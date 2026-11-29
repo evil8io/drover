@@ -1726,6 +1726,71 @@ func deletedToken(steve http.HandlerFunc) (answer http.HandlerFunc, deleteToken 
 // TestWatchEndsWhenTheAllowedSetFetchAnswers401 checks that the ticker of a
 // namespace watch ends the stream, without an event, when the re-read gets
 // the 401 of a deleted token. The stream does not open a new upstream watch.
+// TestUpgradedWatchEndOnA401ClosesItsUpstreamAndFreesItsSlot checks the end
+// of a websocket stream after a 401 of the re-read: the client gets only the
+// close frame with status 1000, the service closes the upstream connection
+// while the client keeps its connection, and the watch slot is free.
+func TestUpgradedWatchEndOnA401ClosesItsUpstreamAndFreesItsSlot(t *testing.T) {
+	t.Parallel()
+	upstreamDone := make(chan struct{})
+	event := eventLine("a")
+	steve, deleteToken := deletedToken(steveLabeledHandler(steveNamespace{name: "a"}))
+	h := newHarnessOpt(t, listUpstream(steve, func(w http.ResponseWriter, r *http.Request) {
+		hijacker, _ := w.(http.Hijacker)
+		conn, buffered, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		_, _ = buffered.Write(wsMessage("", event))
+		_ = buffered.Flush()
+		_, _ = io.Copy(io.Discard, conn)
+		close(upstreamDone)
+	}), shortTTL)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(h.proxy.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	req := h.request(t, http.MethodGet, listPath+"?watch=true", nil, http.Header{
+		"Authorization":         []string{callerToken},
+		"Connection":            []string{"Upgrade"},
+		"Upgrade":               []string{"websocket"},
+		"Sec-WebSocket-Key":     []string{"dGhlIHNhbXBsZSBub25jZQ=="},
+		"Sec-WebSocket-Version": []string{"13"},
+	})
+	if err := req.Write(conn); err != nil {
+		t.Fatalf("write the request: %v", err)
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, req)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("answer = %v, %v, want 101", resp, err)
+	}
+	if frame, err := readWSFrame(reader); err != nil || string(frame.payload) != string(event) {
+		t.Fatalf("first frame = %+v, %v, want the event of a", frame, err)
+	}
+	deleteToken()
+	h.clock.advance(time.Minute)
+
+	select {
+	case <-upstreamDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the upstream connection stayed open after the end, watch slots = %d", h.svc.watches.reservedCount())
+	}
+	if !waitFor(func() bool { return h.svc.watches.reservedCount() == 0 }) {
+		t.Errorf("watch slots = %d after the end, want 0", h.svc.watches.reservedCount())
+	}
+	rest, _ := io.ReadAll(reader)
+	if !bytes.Equal(rest, closeFrame) {
+		t.Errorf("bytes after the 401 = % x, want only the close frame % x", rest, closeFrame)
+	}
+}
+
 func TestWatchEndsWhenTheAllowedSetFetchAnswers401(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
