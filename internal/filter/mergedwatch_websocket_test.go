@@ -446,6 +446,38 @@ func TestPassthroughWebsocketClosesTheConnectionAfterTheUpstreamEnds(t *testing.
 	}
 }
 
+// TestChunkedMergedWatchClosesTheConnectionOfAClientThatDoesNotRead checks
+// that the service closes the connection of a chunked merged watch after the
+// write limit ends the stream of a client that does not read. The reverse
+// proxy otherwise waits in its write to that connection, and the send buffer
+// of the connection stays in the memory of the service.
+func TestChunkedMergedWatchClosesTheConnectionOfAClientThatDoesNotRead(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+
+	large := sizedEvent("a", 1, 2<<20) + "\n"
+	h := newHarnessOpt(t, collectionUpstream(
+		steveHandler("a"),
+		namespaceWatches(release, map[string][]string{"a": {large, large, large, large}}),
+	), withFanout, func(cfg *Config) {
+		cfg.writeTimeout = 100 * time.Millisecond
+		cfg.closeWait = 50 * time.Millisecond
+	})
+	serverURL, closed := closingServer(t, h)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(serverURL, "http://"))
+	if err != nil {
+		t.Fatalf("dial the service: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := h.request(t, http.MethodGet, podsPath+"?watch=true", nil, callerHeader()).Write(conn); err != nil {
+		t.Fatalf("write the request: %v", err)
+	}
+	wantLog(t, h, "ended a merged watch, because its client did not read an event in time")
+	wantConnectionClosed(t, closed)
+}
+
 // largestRead is the frames of a client, and the largest buffer that a read
 // of them gets.
 type largestRead struct {

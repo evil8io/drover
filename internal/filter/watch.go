@@ -439,6 +439,7 @@ func filterWatchBody(ctx context.Context, upstream io.ReadCloser, allow func(nam
 			registry.remove(writer)
 			metrics.watchClosed(ctx)
 			relay.chunked.finish()
+			clientConnOf(ctx).closeAfterEnd()
 		}()
 
 		body, generation := relay.chunked.current()

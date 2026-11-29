@@ -398,6 +398,7 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 		defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
 	}
 	w, r = withClientConn(w, r, s.closeWait)
+	defer clientConnOf(r.Context()).handlerDone()
 	s.proxy.ServeHTTP(w, r)
 }
 
