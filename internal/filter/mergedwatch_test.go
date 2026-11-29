@@ -1144,7 +1144,7 @@ func TestMergedWatchStaysOpenAfterOneFailedReRead(t *testing.T) {
 		steveHandler("a")(w, r)
 	}
 	h := newHarnessOpt(t, collectionUpstream(steve, namespaceWatches(release, map[string][]string{"a": {podEvent("a")}})),
-		withFanout, func(cfg *Config) { cfg.CacheTTL = 100 * time.Millisecond })
+		withFanout, func(cfg *Config) { cfg.CacheTTL = 400 * time.Millisecond })
 
 	_, reader := startMergedWatch(t, h, podsPath+"?watch=true")
 	if got := nextEvent(t, reader); got != podEvent("a") {
@@ -1161,7 +1161,7 @@ func TestMergedWatchStaysOpenAfterOneFailedReRead(t *testing.T) {
 	select {
 	case got := <-lines:
 		t.Fatalf("the stream gave %q with the error %v after one failed re-read, want an open stream", got.line, got.err)
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(time.Second):
 	}
 }
 
