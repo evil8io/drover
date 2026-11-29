@@ -224,18 +224,73 @@ func TestWatchDropsDisallowedNamespace(t *testing.T) {
 
 // TestWatchKeepsTheLastAllowedSetWhenTheFetchIsThrottled checks that the
 // event filter decides on the last allowed set of the stream when the cache
-// entry expired and the shared fetch limit has no token. A rate of 0.001 per
-// second gives a burst of 1, which the first fetch takes.
+// entry expired and the shared fetch limit has no token, for at most two
+// cache TTLs after the fetch of that set. A 429 of the limit of the caller
+// drops the event. A rate of 0.001 per second gives a burst of 1, which the
+// first fetch takes.
 func TestWatchKeepsTheLastAllowedSetWhenTheFetchIsThrottled(t *testing.T) {
 	t.Parallel()
+	shared := func(cfg *Config) { cfg.FetchRate = 0.001 }
+	caller := func(cfg *Config) { cfg.FetchRatePerCaller = 0.001 }
+	allowed := namespaceLine(watchAdded, "a", "")
+	for _, test := range []struct {
+		name    string
+		limit   func(*Config)
+		advance time.Duration
+		want    string
+	}{
+		{"the shared limit one cache TTL later", shared, defaultCacheTTL, allowed},
+		{"the shared limit three cache TTLs later", shared, 3 * defaultCacheTTL, ""},
+		{"the limit of the caller", caller, defaultCacheTTL, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			send := make(chan struct{})
+			h := newHarnessOpt(t, listUpstream(steveHandler("a"), func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", jsonContentType)
+				w.WriteHeader(http.StatusOK)
+				writeWatchLines(w, nil)
+				<-send
+				_, _ = io.WriteString(w, allowed+namespaceLine(watchAdded, "z", ""))
+			}), test.limit)
+
+			resp, err := h.proxy.Client().Do(h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+			if err != nil {
+				t.Fatalf("do request: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			h.clock.advance(test.advance)
+			close(send)
+
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read the stream: %v", err)
+			}
+			if string(body) != test.want {
+				t.Errorf("body = %q, want %q", body, test.want)
+			}
+		})
+	}
+}
+
+// TestWatchDropsTheEventsOfALostNamespaceWhileTheLimitOfTheCallerIsEmpty
+// checks that a caller that keeps its own fetch limit empty does not get the
+// events of a namespace that it lost. A rate of 0.001 per second gives a
+// burst of 1, which the first fetch takes.
+func TestWatchDropsTheEventsOfALostNamespaceWhileTheLimitOfTheCallerIsEmpty(t *testing.T) {
+	t.Parallel()
 	send := make(chan struct{})
-	h := newHarnessOpt(t, listUpstream(steveHandler("a"), func(w http.ResponseWriter, r *http.Request) {
+	set := newNamespaceSet(steveNamespace{name: "a"}, steveNamespace{name: "x"})
+	h := newHarnessOpt(t, listUpstream(set.handler(), func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", jsonContentType)
 		w.WriteHeader(http.StatusOK)
 		writeWatchLines(w, nil)
 		<-send
-		_, _ = io.WriteString(w, namespaceLine(watchAdded, "a", "")+namespaceLine(watchAdded, "z", ""))
-	}), func(cfg *Config) { cfg.FetchRate = 0.001 })
+		_, _ = io.WriteString(w, namespaceLine(watchModified, "x", ""))
+	}), func(cfg *Config) { cfg.FetchRatePerCaller = 0.001 })
 
 	resp, err := h.proxy.Client().Do(h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
 	if err != nil {
@@ -245,16 +300,36 @@ func TestWatchKeepsTheLastAllowedSetWhenTheFetchIsThrottled(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	h.clock.advance(defaultCacheTTL)
+	set.set(steveNamespace{name: "a"})
+	h.clock.advance(10 * defaultCacheTTL)
 	close(send)
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read the stream: %v", err)
 	}
-	if want := namespaceLine(watchAdded, "a", ""); string(body) != want {
-		t.Errorf("body = %q, want only the event of the allowed namespace %q", body, want)
+	if len(body) != 0 {
+		t.Errorf("body = %q, want no event of the lost namespace x", body)
 	}
+}
+
+// TestWatchEndsWhenTheLimitOfTheCallerStaysEmpty checks that the tracker ends
+// the stream after the ERROR event with the Status 410 Expired, when its
+// re-read gets a 429 of the limit of the caller and the last set of the
+// stream is older than two cache TTLs.
+func TestWatchEndsWhenTheLimitOfTheCallerStaysEmpty(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+	h := newHarnessOpt(t, listUpstream(steveHandler("a"), openWatch(release)), shortTTL,
+		func(cfg *Config) { cfg.FetchRatePerCaller = 0.001 })
+
+	reader := startWatch(t, h)
+	h.clock.advance(time.Second)
+
+	wantExpiredEvent(t, nextEvent(t, reader), "the allowed namespaces of the caller changed")
+	wantCleanEnd(t, reader, "the stream stayed open while the limit of the caller had no token")
+	wantLog(t, h, "ended a namespace watch, because the fetch limit of the caller has no token", "cluster=c-1")
 }
 
 // laterEventWatch answers a watch with a BOOKMARK event, and with the event

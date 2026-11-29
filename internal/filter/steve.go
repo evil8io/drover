@@ -233,6 +233,8 @@ func wantDelim(decoder *json.Decoder, delim json.Delim) error {
 // empty when the lookup failed. denied marks the set of a ServiceAccount
 // caller whose rules name no namespace. The cache keeps it for one TTL, so a
 // caller that Kubernetes denies costs one review per TTL, not one per request.
+// fetched is the time of the fetch of the set. throttled is the limit that
+// answered 429, for the empty set that goes with that answer.
 type allowedSet struct {
 	names      []string
 	projects   []string
@@ -240,28 +242,38 @@ type allowedSet struct {
 	mislabeled bool
 	user       string
 	denied     bool
+	fetched    time.Time
+	throttled  string
 }
 
 // allowedNamespace reports whether the caller may see the namespace: its name
 // is in the cached name set, or its project, as namespaceProject gives it, is
 // one of the cached project ids of the caller. A cache error or a denial
-// answers false. A 429 of a fetch rate limit takes last, the set of the last
-// answer, so an open stream does not drop the events of the caller while
-// another caller empties the shared limit. allowedNamespace keeps each new
-// set in last, and an empty set after a denial.
+// answers false. A 429 of the shared limit or of the fetch slots takes last,
+// the set of the last answer, so an open stream does not drop the events of
+// the caller while another caller empties those limits. It takes last only
+// while last is at most two cache TTLs old, and never on a 429 of the limit
+// of the caller, because the caller can keep its own limit empty and keep a
+// lost namespace that way. allowedNamespace keeps each new set in last, and
+// an empty set after a denial.
 func (s *Service) allowedNamespace(ctx context.Context, cluster string, header http.Header, last *lastSet, name string, labels, annotations map[string]string) bool {
 	set, denied, err := s.allowed(ctx, cluster, header)
 	switch {
 	case err != nil:
 		return false
 	case denied != nil:
-		throttled := denied.StatusCode == http.StatusTooManyRequests
 		_ = denied.Body.Close()
-		if !throttled {
+		if denied.StatusCode != http.StatusTooManyRequests {
 			last.store(allowedSet{})
 			return false
 		}
+		if set.throttled == limitCaller {
+			return false
+		}
 		set = last.load()
+		if s.now().Sub(set.fetched) > 2*s.cache.ttl {
+			return false
+		}
 	default:
 		last.store(set)
 	}
@@ -285,15 +297,15 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 	set, resp, err := s.cache.do(ctx, key, func() (allowedSet, *http.Response, error) {
 		// The caller limit runs first, so a throttled caller takes no shared token.
 		if throttled, err := s.waitFetch(ctx, s.callers.get(caller), limitCaller); throttled != nil || err != nil {
-			return allowedSet{}, throttled, err
+			return allowedSet{throttled: limitCaller}, throttled, err
 		}
 		if sharedFetchLimited(ctx) {
 			if throttled, err := s.waitFetch(ctx, s.limiter, limitShared); throttled != nil || err != nil {
-				return allowedSet{}, throttled, err
+				return allowedSet{throttled: limitShared}, throttled, err
 			}
 		}
 		if throttled, err := s.takeFetchSlot(ctx); throttled != nil || err != nil {
-			return allowedSet{}, throttled, err
+			return allowedSet{throttled: limitParallel}, throttled, err
 		}
 		defer func() { <-s.fetchSlots }()
 		// The fetch runs to its end and fills the cache, also when the caller
@@ -912,6 +924,9 @@ func (c *cache) do(ctx context.Context, key string, fetch func() (allowedSet, *h
 // the entries.
 func (c *cache) run(key string, call *fetchCall, fetch func() (allowedSet, *http.Response, error)) {
 	set, resp, err := fetch()
+	if err == nil && resp == nil {
+		set.fetched = c.now()
+	}
 	entry, keep := cacheEntry{set: set}, err == nil && resp == nil
 	if err == nil && resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 		_ = resp.Body.Close()

@@ -449,15 +449,15 @@ func TestAllowedSetFetchAnswers429WithoutAFreeSlot(t *testing.T) {
 
 // TestAllowedNamespaceForgetsTheLastSetAfterADenial checks that the event
 // filter does not fall back to the set from before a 403 of the fetch when a
-// later fetch is throttled. A rate of 0.04 per second gives a burst of 1. One
-// cache TTL later, the next token is 10 s away, above fetchWaitCap.
+// later fetch is throttled. A shared rate of 0.04 per second gives a burst of
+// 1. One cache TTL later, the next token is 10 s away, above fetchWaitCap.
 func TestAllowedNamespaceForgetsTheLastSetAfterADenial(t *testing.T) {
 	t.Parallel()
 	h := newHarnessOpt(t, listUpstream(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
-	}, namespaceListHandler), func(cfg *Config) { cfg.FetchRatePerCaller = 0.04 })
+	}, namespaceListHandler), func(cfg *Config) { cfg.FetchRate = 0.04 })
 	ctx := context.Background()
-	last := &lastSet{set: allowedSet{names: []string{"a"}}}
+	last := &lastSet{set: allowedSet{names: []string{"a"}, fetched: h.clock.Now()}}
 
 	if h.svc.allowedNamespace(ctx, "c-1", callerHeader(), last, "a", nil, nil) {
 		t.Fatal("allowedNamespace = true after a 403 of the fetch, want false")

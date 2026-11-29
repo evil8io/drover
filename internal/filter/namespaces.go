@@ -285,7 +285,10 @@ func transformsObject(accept string) bool {
 // fetch per cache TTL. It ends the stream when the re-read gets a 401, because
 // the credential of the caller is then not valid any more. With the empty
 // set instead, a watch without a selector stays open on the service token
-// until its upstream watch ends.
+// until its upstream watch ends. It also ends the stream when the limit of
+// the caller answers 429 and the last set of the stream is older than two
+// cache TTLs. The caller can keep its own limit empty, and the stream then
+// keeps a lost namespace without a DELETED event.
 func (s *Service) trackNamespaceWatch(ctx context.Context, w *namespaceWatch) {
 	done := s.watches.done(w.relay.writer)
 	ticker := time.NewTicker(s.cache.ttl)
@@ -305,6 +308,11 @@ func (s *Service) trackNamespaceWatch(ctx context.Context, w *namespaceWatch) {
 			_ = denied.Body.Close()
 			s.logger.InfoContext(ctx, "ended a namespace watch, because the allowed-set fetch answered 401 for the credential of the caller", "cluster", w.cluster)
 			s.watches.end(w.relay.writer)
+			return
+		}
+		if denied != nil && set.throttled == limitCaller && s.now().Sub(w.last.load().fetched) > 2*s.cache.ttl {
+			_ = denied.Body.Close()
+			s.expireNamespaceWatch(ctx, w, "ended a namespace watch, because the fetch limit of the caller has no token, and the last allowed set of the stream is older than two cache TTLs")
 			return
 		}
 		set, ok := trackedAnswer(set, denied, err)
