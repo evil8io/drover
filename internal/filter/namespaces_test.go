@@ -441,7 +441,9 @@ func TestListNameSelectorOnANamespaceWhoseLabelDisagreesWithItsAnnotation(t *tes
 // not a failed fetch. A member of another project can put the label of p-v
 // on many namespaces with large metadata.
 func TestListNameSelectorWhenAProjectPageIsTooLarge(t *testing.T) {
-	t.Parallel()
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large page, and the timers of the parallel tests
+	// then fire late.
 	for _, test := range []struct {
 		name  string
 		count int
@@ -722,7 +724,9 @@ func TestListSteveTokenTooLarge(t *testing.T) {
 // TestListStevePageTooLarge checks that a Steve page above maxStevePage fails
 // the fetch, also when each string is below maxSteveBody.
 func TestListStevePageTooLarge(t *testing.T) {
-	t.Parallel()
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large page, and the timers of the parallel tests
+	// then fire late.
 	h := newHarness(t, listUpstream(steveItems(maxStevePage/(maxSteveBody/2)+1, maxSteveBody/2), namespaceListHandler))
 
 	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
@@ -733,7 +737,9 @@ func TestListStevePageTooLarge(t *testing.T) {
 // maxSteveBody, with strings below it, gives the allowed set. The decoder thus
 // does not hold the whole page in memory.
 func TestListStevePageAboveTheTokenLimit(t *testing.T) {
-	t.Parallel()
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large page, and the timers of the parallel tests
+	// then fire late.
 	const count = 5
 	h := newHarness(t, listUpstream(steveItems(count, maxSteveBody/2), namespaceListHandler))
 
@@ -775,7 +781,9 @@ func escapedNamespace(t *testing.T, name, label, annotation string) []byte {
 // whose metadata is above maxSteveBody in total, with each string below it,
 // is in the allowed set.
 func TestListAllowsANamespaceAboveTheTokenLimitInTotal(t *testing.T) {
-	t.Parallel()
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large page, and the timers of the parallel tests
+	// then fire late.
 	item := escapedNamespace(t, "a", "p-a", "c-1:p-a")
 	h := newHarness(t, listUpstream(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

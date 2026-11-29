@@ -635,7 +635,9 @@ func TestUpgradedWatchSwapLogsNoExtensionValue(t *testing.T) {
 // that event, and the stream goes on with the next event, as plain JSON in a
 // text frame or as base64 text.
 func TestUpgradeDropsALargeEventOfANamespaceThatTheCallerCannotSee(t *testing.T) {
-	t.Parallel()
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large event, and the timers of the parallel tests
+	// then fire late.
 	large := []byte(largeEvent("other", "p-1", "c-1:p-2", 1100<<10) + "\n")
 	for _, subprotocol := range subprotocols {
 		t.Run(subprotocolName(subprotocol), func(t *testing.T) {
@@ -656,7 +658,9 @@ func TestUpgradeDropsALargeEventOfANamespaceThatTheCallerCannotSee(t *testing.T)
 // an allowed namespace reaches the caller as one message, with the event and
 // a newline.
 func TestUpgradePassesALargeEventOfTheCaller(t *testing.T) {
-	t.Parallel()
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large event, and the timers of the parallel tests
+	// then fire late.
 	large := []byte(largeEvent("a", "", "", 1100<<10) + "\n")
 	for _, subprotocol := range subprotocols {
 		t.Run(subprotocolName(subprotocol), func(t *testing.T) {

@@ -490,7 +490,9 @@ func TestWatchKeepsTheProjectSelectorWhenANamespaceOfAnotherProjectHasItsLabel(t
 // metadata above maxSteveBody in total, does not end the project-selector
 // watch of a member of p-v.
 func TestWatchKeepsItsProjectSelectorWithALargeNamespaceOfAnotherProject(t *testing.T) {
-	t.Parallel()
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large namespace, and the timers of the parallel tests
+	// then fire late.
 	item := escapedNamespace(t, "other", "p-v", "c-1:p-a")
 	release := make(chan struct{})
 	defer close(release)
