@@ -179,7 +179,7 @@ With `--fanout` on, the service also answers a cluster-wide watch, for example `
 
    The memory bound has these costs:
 
-   - Callers at the connection limit per caller can keep all connections of the service. With the defaults, 4 callers with 5 merged watches of 50 namespaces each take 1000 of the 1024 connections. A new merged watch of another caller then gets the 429 error until a connection is returned. An operator with a larger memory limit raises `--fanout-max-watch-connections` and `--fanout-max-watch-connections-per-caller`.
+   - Callers at the connection limit per caller can keep all connections of the service. With the defaults, 4 callers with 5 merged watches of 50 namespaces each take 1000 of the 1024 connections. A new merged watch of another caller then gets the 429 error until a connection is returned. An operator with a larger memory limit raises `--fanout-max-watch-connections` and `--fanout-max-watch-connections-per-caller`, see Memory budget.
    - While another merge waits for an event slot, a client must take each event within 3 s. The client thus needs a read rate of at least the event size divided by 3 s, for example 1 MiB/s for an event of 3 MiB. The limit is fixed. It does not depend on the progress of the write. With a limit on progress only, a caller that reads slowly on purpose keeps an event slot for minutes.
    - A ConfigMap below its data limit of 1 MiB can be above the event limit of 3 MiB as JSON. The JSON encoder of the API server writes `<`, `>`, `&`, and most control characters as 6 bytes each. Each update of such an object ends the merged watches that include its namespace with the 410 error. The data of a Secret is base64 text in JSON, so a Secret does not have this problem.
 
@@ -258,6 +258,26 @@ The upstream is the Rancher Service inside the cluster, for example `http://ranc
 The service also starts without a token file. Until the token file contains a token, the service returns a 502 Status on a filtered request.
 
 The service always answers `GET /healthz` with status 200 and body `ok`. It answers `GET /readyz` with status 200 and body `ok` in normal operation. After the shutdown starts, it answers `GET /readyz` with status 503 and body `draining`.
+
+### Memory budget
+
+The memory limit of the pod, the connection limits of the merged watches, the watch limit, and the event slots belong together. The memory of the service is at most the sum of these parts:
+
+| Part | Formula | With the defaults |
+| --- | --- | --- |
+| Upstream connections of the merged watches | `--fanout-max-watch-connections` × 64 KiB | 1024 × 64 KiB = 64 MiB |
+| Event slots | 8 slots × (2 × 3 MiB + 64 KiB) | about 49 MiB |
+| Namespace watches | `--max-watches` × (4 KiB + 32 KiB + 32 KiB) | 1000 × 68 KiB, about 66 MiB |
+| Fetch slots | 4 fetches × 2 × 2 MiB | 16 MiB |
+| Base | The binary, the caches, and the goroutines of the open streams | |
+
+The 64 KiB of a connection includes its socket receive buffer of 16 KiB, which Linux doubles. A namespace watch holds a read buffer of 4 KiB, at most 32 KiB of an event without an event slot, and the same socket receive buffer. A fetch holds the buffer of its decoder and one string of at most 2 MiB. For one caller, the parts are `--fanout-max-watch-connections-per-caller` × 64 KiB, 2 event slots, `--max-watches-per-caller` × 68 KiB, and 2 fetch slots. With the defaults, that sum is about 16 MiB + 12 MiB + 7 MiB + 8 MiB = 44 MiB.
+
+The service sets the soft memory limit of the Go runtime to 60 percent of the memory limit of the pod. The soft limit does not count the socket buffers in the kernel, so 40 percent stays for them.
+
+Raise `--fanout-max-watch-connections`, `--fanout-max-watch-connections-per-caller`, and `--max-watches` only together with the memory limit of the pod. With the defaults, one caller at every limit stays below a memory limit of 256Mi. Several callers that each use every path at its limit at the same time can still go above a memory limit of 256Mi. The send buffers of the client connections are not in the sum, because the kernel sizes them.
+
+A correct deployment sees the connection limit first. With the default of 1024 connections per replica, a replica admits about 100 merged watches of 10 namespaces each. A merged watch above that limit gets the 429 error with a `Retry-After` of 10 s, and the client watches again later.
 
 ## Behaviour differences
 
