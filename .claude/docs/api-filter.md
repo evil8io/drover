@@ -262,7 +262,13 @@ A Status body that the service writes for an error does not contain an internal 
 
 A log line for a review has the fields `cluster`, `outcome`, and `status`. The value of `outcome` is `passthrough`, `native`, `granted`, or `error`.
 
-Both kinds of log line have the field `user`, with the Rancher user id of the caller from a SelfSubjectReview. The field is present only when the service resolves that id. For a ServiceAccount caller, `user` is the subject of the token, for example `system:serviceaccount:<namespace>:<name>`. The service reads that subject from the payload of the token, and it does not verify the subject. The rules review shows only that the token authenticates. The service also keys the watch slots and the in-flight slots of the caller on that subject. The difference has an effect only when another JWT authenticator of the cluster accepts a token whose `sub` claim starts with `system:serviceaccount:`. The caller of such a token then counts against the limits of that ServiceAccount, and its log lines contain the name of that ServiceAccount. A metric attribute does not contain the user name, because a user name has an unbounded value set. When an attribute has an unbounded value set, the cardinality of the metric is unbounded.
+Both kinds of log line have the field `user`, with the Rancher user id of the caller from a SelfSubjectReview. The field is present only when the service resolves that id. For a ServiceAccount caller, `user` is the subject of the token, for example `system:serviceaccount:<namespace>:<name>`. The service reads that subject from the payload of the token, and it does not verify the subject. The rules review shows only that the token authenticates. The service uses that subject for these items:
+
+- the watch slots, the in-flight slots, the event slots, and the upstream watch connections of the caller,
+- the field `user` of the log lines,
+- the span attribute `drover.user`.
+
+The difference has an effect only when two conditions are true. First, another JWT authenticator of the cluster accepts a token whose `sub` claim starts with `system:serviceaccount:`. Second, the identity of that token has a ClusterRoleBinding that gives `get` on `namespaces` with `resourceNames`. Without such a binding, the rules review gives a denied set, and the caller gets the native 403 error. When both conditions are true, the caller of such a token counts against the limits of that ServiceAccount, and its log lines and spans contain the name of that ServiceAccount. A metric attribute does not contain the user name, because a user name has an unbounded value set. When an attribute has an unbounded value set, the cardinality of the metric is unbounded.
 
 The service never logs a token, a cookie, a request body, or a header value outside a fixed set of names. Of a websocket handshake, it logs only these values:
 
@@ -270,7 +276,11 @@ The service never logs a token, a cookie, a request body, or a header value outs
 - the subprotocol of a merged watch, which is `binary.k8s.io`, `base64.binary.k8s.io`, or empty, at the `debug` level,
 - the name of the websocket extension of an answer to a namespace watch, `permessage-deflate` or `other`. The name is in the field `extension` of the `error` line for that extension, and in the field `error` of the line for a failed new upstream watch.
 
-The one exception is the `proxy error` line of the reverse proxy. When the upstream switches to another protocol than the request asks for, the field `error` of that line contains the `Upgrade` value of the request and of the answer.
+The one exception is the `proxy error` line of the reverse proxy. The field `error` of that line contains an `Upgrade` value in these cases:
+
+- The `Upgrade` value of the request has a character that is not printable ASCII ("client tried to switch to invalid protocol").
+- The `Upgrade` value of the answer has a character that is not printable ASCII ("backend tried to switch to invalid protocol").
+- The upstream switches to another protocol than the request asks for. The field then contains the `Upgrade` value of the request and of the answer.
 
 It logs a namespace name at the `debug` level. At the `info` level, it logs a namespace name only in these cases:
 
