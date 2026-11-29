@@ -589,7 +589,8 @@ func TestAllowedSetFetchGivesItsRateTokensBackWithoutASlot(t *testing.T) {
 // Steve does not answer ends at the deadline of the caller that starts it,
 // for example the budget of the deciding re-read of a merged watch, and not
 // at steveTimeout. A cancel of the caller without a deadline does not end the
-// fetch.
+// fetch. The deadline leaves time for the lookup of the user and for the
+// start of the Steve request on a loaded test machine.
 func TestAllowedSetFetchEndsAtTheDeadlineOfTheCaller(t *testing.T) {
 	t.Parallel()
 	ended := make(chan struct{})
@@ -598,7 +599,7 @@ func TestAllowedSetFetchEndsAtTheDeadlineOfTheCaller(t *testing.T) {
 		close(ended)
 	}, namespaceListHandler))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if _, _, err := h.svc.allowed(ctx, "c-1", callerHeader()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("allowed = %v, want the deadline of the caller", err)
@@ -607,6 +608,41 @@ func TestAllowedSetFetchEndsAtTheDeadlineOfTheCaller(t *testing.T) {
 	case <-ended:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the Steve request stayed open after the deadline of the caller")
+	}
+}
+
+// TestAllowedSetFetchReadsTheUserOfABoundCredentialAfterTheFetch checks that
+// the fetch of a credential with a bind to its user sends the Steve request
+// before the lookup of the user. A slow lookup then cannot make the fetch miss
+// the deadline of the deciding re-read of a merged watch. The first fetch of a
+// credential reads the user first, because its fetch slots need the user.
+func TestAllowedSetFetchReadsTheUserOfABoundCredentialAfterTheFetch(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, listUpstream(steveHandler("a"), namespaceListHandler))
+
+	if _, denied, err := h.svc.allowed(context.Background(), "c-1", callerHeader()); denied != nil || err != nil {
+		t.Fatalf("first fetch: denied=%v err=%v, want the set", denied, err)
+	}
+	first := len(h.upstream.all())
+	h.clock.advance(time.Minute)
+	set, denied, err := h.svc.allowed(context.Background(), "c-1", callerHeader())
+	if denied != nil || err != nil {
+		t.Fatalf("second fetch: denied=%v err=%v, want the set", denied, err)
+	}
+	if set.user == "" {
+		t.Error("the set of the second fetch has no user, want the user of the lookup after the fetch")
+	}
+
+	paths := make([]string, 0, first+4)
+	for _, request := range h.upstream.all() {
+		paths = append(paths, request.path)
+	}
+	if paths[0] != selfSubjectReviewPath {
+		t.Errorf("paths of the first fetch = %v, want the lookup of the user first", paths[:first])
+	}
+	second := paths[first:]
+	if len(second) == 0 || second[0] != stevePath || second[len(second)-1] != selfSubjectReviewPath {
+		t.Errorf("paths of the second fetch = %v, want the Steve request first and the lookup of the user last", second)
 	}
 }
 

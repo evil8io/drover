@@ -458,10 +458,15 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 		}
 		fetchCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 		defer cancel()
-		// We read the user before the fetch takes a slot. The tokens of one user
-		// thus share the slots of that user, also when their fetches fail.
+		// For a credential without a bind, we read the user before the fetch
+		// takes a slot. The tokens of one user thus share the slots of that
+		// user, also when their fetches fail. For a bound credential, the bind
+		// gives the slot, and we read the user after the fetch. A slow lookup
+		// then cannot make the fetch miss its deadline.
+		_, serviceAccount := serviceAccountSubject(auth)
+		lookupFirst := !serviceAccount && s.callers.key(caller) == caller
 		user := ""
-		if _, ok := serviceAccountSubject(auth); !ok {
+		if lookupFirst {
 			if user = s.fetchCallerName(fetchCtx, cluster, auth, cookie); user != "" {
 				s.callers.bind(caller, slotCaller(cluster, allowedSet{user: user}, header))
 			}
@@ -476,6 +481,9 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 		}
 		defer s.fetchSlots.release(slot)
 		set, resp, err := s.fetchAllowed(fetchCtx, cluster, auth, cookie, user)
+		if err == nil && resp == nil && !serviceAccount && !lookupFirst {
+			set.user = s.fetchCallerName(fetchCtx, cluster, auth, cookie)
+		}
 		if err == nil && resp == nil && set.user != "" {
 			s.callers.bind(caller, slotCaller(cluster, set, header))
 		}
