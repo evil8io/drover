@@ -116,9 +116,9 @@ func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(nam
 		"cluster", cluster, "base64", subprotocol == base64Subprotocol)
 
 	reader, writer := io.Pipe()
-	registry.add(writer, true, slot)
-	metrics.watchOpened(ctx)
 	relay := &watchRelay{writer: writer, upgraded: newUpstreamHolder(upstream)}
+	registry.add(writer, true, slot, &relay.mu)
+	metrics.watchOpened(ctx)
 	resp.Body = &upgradedWatch{PipeReader: reader, upstream: relay.upgraded}
 
 	end := func() {

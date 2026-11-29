@@ -89,12 +89,15 @@ func filterEvent(raw json.RawMessage, allow func(name string, labels map[string]
 }
 
 // watchStream is one open watch stream. upgraded marks a stream of a
-// websocket connection, which needs a close frame before the pipe ends.
+// websocket connection, which needs a close frame before the pipe ends. lock,
+// when it is not nil, is the lock that the writers of the stream hold for one
+// whole frame.
 type watchStream struct {
 	upgraded bool
 	ended    bool
 	done     chan struct{}
 	slot     *watchSlot
+	lock     sync.Locker
 }
 
 // watchSlot is one reserved place in the watch limits. It counts from
@@ -186,11 +189,11 @@ func (r *watchRegistry) reservedCount() int {
 }
 
 // add registers the stream of w, and binds slot to it, so remove frees the
-// slot.
-func (r *watchRegistry) add(w *io.PipeWriter, upgraded bool, slot *watchSlot) {
+// slot. lock is the lock of the writers of an upgraded stream, or nil.
+func (r *watchRegistry) add(w *io.PipeWriter, upgraded bool, slot *watchSlot, lock sync.Locker) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.streams[w] = &watchStream{upgraded: upgraded, done: make(chan struct{}), slot: slot}
+	r.streams[w] = &watchStream{upgraded: upgraded, done: make(chan struct{}), slot: slot, lock: lock}
 }
 
 func (r *watchRegistry) remove(w *io.PipeWriter) {
@@ -241,8 +244,14 @@ func (r *watchRegistry) end(w *io.PipeWriter) {
 		return
 	}
 	if stream.upgraded {
+		// The timer starts before the wait for the lock, because a writer
+		// that holds the lock can wait for a client that reads nothing.
 		timer := time.AfterFunc(closeFrameWait, func() { _ = w.Close() })
 		defer timer.Stop()
+		if stream.lock != nil {
+			stream.lock.Lock()
+			defer stream.lock.Unlock()
+		}
 		_, _ = w.Write(closeFrame)
 	}
 	_ = w.Close()
@@ -404,7 +413,7 @@ func (r *watchRelay) swap(resp *http.Response) error {
 // event on cluster in drover.filter.events.dropped.
 func filterWatchBody(ctx context.Context, upstream io.ReadCloser, allow func(name string, labels map[string]string) bool, logger *slog.Logger, registry *watchRegistry, slot *watchSlot, metrics *metrics, cluster string) (io.ReadCloser, *watchRelay) {
 	reader, writer := io.Pipe()
-	registry.add(writer, false, slot)
+	registry.add(writer, false, slot, nil)
 	metrics.watchOpened(ctx)
 	relay := &watchRelay{writer: writer, chunked: newUpstreamHolder(upstream)}
 

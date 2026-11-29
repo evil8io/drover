@@ -779,7 +779,7 @@ func TestWatchRegistryEndIsIdempotentForAnUpgradedStream(t *testing.T) {
 	t.Parallel()
 	reader, writer := io.Pipe()
 	registry, slot := newTestRegistry(t)
-	registry.add(writer, true, slot)
+	registry.add(writer, true, slot, nil)
 
 	var frames []wsTestFrame
 	done := make(chan struct{})

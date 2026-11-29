@@ -338,6 +338,50 @@ func TestMergedWatchUpgradeClosesTheConnectionAfterTheEnd(t *testing.T) {
 	wantConnectionClosed(t, closed)
 }
 
+// TestWatchRegistryEndHoldsTheLockOfTheStream checks that the end of an
+// upgraded stream writes the close frame and closes the pipe under the lock
+// of the writers of the stream. A frame of a writer then cannot come between
+// the close frame and the end of the pipe.
+func TestWatchRegistryEndHoldsTheLockOfTheStream(t *testing.T) {
+	t.Parallel()
+	reader, writer := io.Pipe()
+	registry, slot := newTestRegistry(t)
+	var lock sync.Mutex
+	registry.add(writer, true, slot, &lock)
+
+	lock.Lock()
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		registry.end(writer)
+	}()
+	frames := make(chan []byte, 1)
+	go func() {
+		frame := make([]byte, len(closeFrame))
+		n, _ := io.ReadFull(reader, frame)
+		frames <- frame[:n]
+	}()
+	select {
+	case frame := <-frames:
+		t.Fatalf("the end wrote %x while a writer held the lock of the stream", frame)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	lock.Unlock()
+	select {
+	case frame := <-frames:
+		if !bytes.Equal(frame, closeFrame) {
+			t.Errorf("frame = %x, want the close frame %x", frame, closeFrame)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the end did not write the close frame after the lock was free")
+	}
+	<-ended
+	if _, err := reader.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("read after the close frame = %v, want io.EOF", err)
+	}
+}
+
 // largestRead is the frames of a client, and the largest buffer that a read
 // of them gets.
 type largestRead struct {

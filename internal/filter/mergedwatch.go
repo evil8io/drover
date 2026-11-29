@@ -374,7 +374,7 @@ func (s *Service) newMerge(req *http.Request, target collectionTarget, slot *wat
 
 	key := req.Header.Get("Sec-Websocket-Key")
 	if !isWebsocketUpgrade(req.Header) || key == "" {
-		s.watches.add(writer, false, slot)
+		s.watches.add(writer, false, slot, nil)
 		s.metrics.watchOpened(ctx)
 		return merge, &http.Response{
 			Status:        "200 OK",
@@ -400,7 +400,7 @@ func (s *Service) newMerge(req *http.Request, target collectionTarget, slot *wat
 		header.Set("Sec-Websocket-Protocol", subprotocol)
 	}
 
-	s.watches.add(writer, true, slot)
+	s.watches.add(writer, true, slot, &merge.mu)
 	s.metrics.watchOpened(ctx)
 	s.logger.DebugContext(ctx, "opened an upgraded merged watch",
 		"cluster", target.cluster, "resource", target.resource, "subprotocol", subprotocol)
