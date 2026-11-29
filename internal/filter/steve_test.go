@@ -587,6 +587,31 @@ func TestAllowedSetFetchGivesItsRateTokensBackWithoutASlot(t *testing.T) {
 	}
 }
 
+// TestAllowedSetFetchEndsAtTheDeadlineOfTheCaller checks that a fetch that
+// Steve does not answer ends at the deadline of the caller that starts it,
+// for example the budget of the deciding re-read of a merged watch, and not
+// at steveTimeout. A cancel of the caller without a deadline does not end the
+// fetch.
+func TestAllowedSetFetchEndsAtTheDeadlineOfTheCaller(t *testing.T) {
+	t.Parallel()
+	ended := make(chan struct{})
+	h := newHarness(t, listUpstream(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+		close(ended)
+	}, namespaceListHandler))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, _, err := h.svc.allowed(ctx, "c-1", callerHeader()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("allowed = %v, want the deadline of the caller", err)
+	}
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Steve request stayed open after the deadline of the caller")
+	}
+}
+
 // TestReReadWithoutASlotGivesNoSharedTokenBack checks that a re-read of an
 // open watch, which skips the shared fetch limit, does not add a token to that
 // limit when it does not get a fetch slot. A shared rate of 0.1 per second

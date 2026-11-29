@@ -453,8 +453,14 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 		}
 		// The fetch runs to its end and fills the cache, also when the caller
 		// goes away. Otherwise a caller that cancels each request costs one
-		// fetch per request.
-		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), steveTimeout)
+		// fetch per request. The fetch keeps a deadline of the caller, for
+		// example the budget of the deciding re-read of a merged watch, so a
+		// fetch that Rancher does not answer frees its slots at that time.
+		deadline := time.Now().Add(steveTimeout)
+		if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
+			deadline = callerDeadline
+		}
+		fetchCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 		defer cancel()
 		// The user is known before the fetch takes a slot, so the tokens of one
 		// user share the slots of that user, also when their fetches fail.

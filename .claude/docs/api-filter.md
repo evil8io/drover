@@ -46,7 +46,7 @@ The cache of allowed sets has one entry per cluster and per credential that Ranc
 
 All these forms of one token are the same credential, and thus have one cache entry. A second `Authorization` value, a second `R_SESS` cookie, and any other cookie are not part of the cache key.
 
-The cache keeps a 401 or a 403 error of the fetch for one cache TTL, as it keeps an allowed set. A fetch that started runs to its end, also when the client closes its connection. The service keeps the answer of that fetch in the cache.
+The cache keeps a 401 or a 403 error of the fetch for one cache TTL, as it keeps an allowed set. A fetch that started runs to its end, also when the client closes its connection. It ends at a deadline that the service sets for the read, for example the budget of the deciding re-read of a merged watch, and at 30 s. The service keeps the answer of that fetch in the cache.
 
 To fetch the allowed set, the service reads from Steve, from the project list, or from the rules review. When one of these reads gets a 401 or 403 error, the caller gets the native 403 error of its own request, with its message. The native 403 error is the answer of Rancher to the original request of the caller. A client that gets a 401 error for a valid token authenticates again. The native answer contains the name of the permission that the caller does not have. The service returns a 429 error of a fetch rate limit to the caller unchanged.
 
