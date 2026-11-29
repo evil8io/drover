@@ -432,7 +432,7 @@ func (s *Syncer) syncAccounts(ctx context.Context, token, cluster string, projec
 			if member.Metadata.DeletionTimestamp != "" {
 				continue
 			}
-			s.ensureRoleBindings(ctx, token, cluster, member.Metadata.Name, name, uid, roleBindingsIn[member.Metadata.Name], run)
+			s.ensureRoleBindings(ctx, token, cluster, member, name, uid, roleBindingsIn[member.Metadata.Name], true, run)
 		}
 	}
 	// The lister can reach a project that is newer than the project list of
@@ -699,13 +699,46 @@ func (s *Syncer) ensureClusterBindings(ctx context.Context, token, cluster, name
 }
 
 // ensureRoleBindings reconciles the role bindings of project name in the
-// namespace nsName. existing are the bindings with the role label in it.
-func (s *Syncer) ensureRoleBindings(ctx context.Context, token, cluster, nsName, name, uid string, existing []binding, run *counters) {
+// namespace member. existing are the bindings with the role label in it. With
+// check, it reads the namespace before the first write, and it writes nothing
+// when sameNamespace is false.
+func (s *Syncer) ensureRoleBindings(ctx context.Context, token, cluster string, member namespace, name, uid string, existing []binding, check bool, run *counters) {
+	nsName := member.Metadata.Name
 	collection := roleBindingsPath(cluster, nsName)
 	for _, role := range accountRoles {
 		want := accountBinding("RoleBinding", roleBindingName(role), nsName, role.clusterRole, cluster, name, uid, role)
-		s.reconcileBinding(ctx, token, cluster, collection, want, findBinding(existing, want.Metadata.Name), name, run)
+		have := findBinding(existing, want.Metadata.Name)
+		if have != nil && have.RoleRef == want.RoleRef && sameBinding(*have, want) {
+			continue
+		}
+		if check {
+			if !s.sameNamespace(ctx, token, cluster, member, run) {
+				return
+			}
+			check = false
+		}
+		s.reconcileBinding(ctx, token, cluster, collection, want, have, name, run)
 	}
+}
+
+// sameNamespace reads the namespace of item again, and reports whether it
+// still has the uid and the project of item. A list or a queue item can be
+// older than the namespace. A namespace can be deleted and created again with
+// the same name in another project, and a role binding of the old project
+// would then grant its rights in a namespace of the other project.
+func (s *Syncer) sameNamespace(ctx context.Context, token, cluster string, item namespace, run *counters) bool {
+	var fresh namespace
+	found, err := s.getObject(ctx, token, namespacePath(cluster, item.Metadata.Name), &fresh)
+	if err != nil {
+		s.accountFailure(ctx, run, "the namespace request failed", err, "cluster", cluster, "namespace", item.Metadata.Name)
+		return false
+	}
+	if found && fresh.Metadata.UID == item.Metadata.UID && projectOf(fresh, cluster) == projectOf(item, cluster) {
+		return true
+	}
+	s.logger.DebugContext(ctx, "the namespace changed after the list, so the service writes no role binding in it",
+		"cluster", cluster, "namespace", item.Metadata.Name)
+	return false
 }
 
 func findBinding(items []binding, name string) *binding {
@@ -1123,13 +1156,23 @@ func (s *Syncer) applyAccounts(ctx context.Context, cluster string, watch *clust
 		s.accountFailure(ctx, nil, "the role binding list request failed", err, "cluster", cluster, "namespace", nsName)
 		return
 	}
+	// The list of the lister can be older than the namespace. A watch item
+	// is the newest state, and a later event of the namespace follows it.
+	check := item.origin == originProject
 	if uid != "" {
-		s.ensureRoleBindings(ctx, token, cluster, nsName, name, uid, existing, nil)
+		s.ensureRoleBindings(ctx, token, cluster, item.target, name, uid, existing, check, nil)
 	} else {
 		for _, b := range existing {
-			if managedRoleBinding(b) && (!waiting || b.Metadata.Labels[accountProjectKey] != name) {
-				s.dropBinding(ctx, token, cluster, roleBindingsPath(cluster, nsName), b, b.Metadata.Labels[accountProjectKey], nil)
+			if !managedRoleBinding(b) || (waiting && b.Metadata.Labels[accountProjectKey] == name) {
+				continue
 			}
+			if check {
+				if !s.sameNamespace(ctx, token, cluster, item.target, nil) {
+					break
+				}
+				check = false
+			}
+			s.dropBinding(ctx, token, cluster, roleBindingsPath(cluster, nsName), b, b.Metadata.Labels[accountProjectKey], nil)
 		}
 	}
 	seen[nsName] = key

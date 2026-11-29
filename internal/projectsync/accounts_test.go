@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -957,6 +958,100 @@ func TestWorkerDeletesTheRoleBindingsOfTheOldProjectOfAMovedNamespace(t *testing
 		if got := filterMethod(fake.requestsOfPath(path), http.MethodDelete); len(got) != 1 {
 			t.Errorf("DELETE requests of %s = %d, want 1", path, len(got))
 		}
+	}
+}
+
+// subjectNamespaces returns the subject namespace of every role binding that
+// a POST or a PUT under the role binding collection of ns wrote.
+func subjectNamespaces(t *testing.T, fake *accountsFake, ns string) []string {
+	t.Helper()
+	collection := roleBindingsPath(acctCluster, ns)
+	var out []string
+	for _, req := range fake.all() {
+		if (req.method == http.MethodPost && req.path == collection) ||
+			(req.method == http.MethodPut && strings.HasPrefix(req.path, collection+"/")) {
+			for _, s := range decodeBody[binding](t, req.body).Subjects {
+				out = append(out, s.Namespace)
+			}
+		}
+	}
+	return out
+}
+
+// TestReconcileWritesNoRoleBindingIntoANamespaceCreatedAgainInAnotherProject
+// checks a namespace of p-alpha that is deleted and created again in p-beta
+// between the namespace list and the role binding list of a run.
+func TestReconcileWritesNoRoleBindingIntoANamespaceCreatedAgainInAnotherProject(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", nil)
+	fake.addProject("p-beta", nil)
+	fake.addNamespace(tenantNamespace("shared", "p-alpha"))
+	syncer, _ := newAccountsSyncer(t, fake)
+	syncer.reconcile(context.Background())
+	sharedPath := namespacePath(acctCluster, "shared")
+
+	fake.resetRequests()
+	syncer.reconcile(context.Background())
+	if got := filterMethod(fake.requestsOfPath(sharedPath), http.MethodGet); len(got) != 0 {
+		t.Errorf("reads of shared in a run without a role binding write = %d, want 0", len(got))
+	}
+
+	beta := fake.namespaceUID(accountNamespace(acctCluster, "p-beta"))
+	var once sync.Once
+	fake.onRequest(func(method, path string) {
+		if method != http.MethodGet || path != roleBindingsPath(acctCluster, "") {
+			return
+		}
+		once.Do(func() {
+			created := tenantNamespace("shared", "p-beta")
+			created.Metadata.UID = "uid-shared-2"
+			fake.addNamespace(created)
+			for _, role := range accountRoles {
+				fake.addRoleBinding("shared", accountBinding("RoleBinding", roleBindingName(role), "shared",
+					role.clusterRole, acctCluster, "p-beta", beta, role))
+			}
+		})
+	})
+	fake.resetRequests()
+	syncer.reconcile(context.Background())
+
+	if got := subjectNamespaces(t, fake, "shared"); len(got) != 0 {
+		t.Errorf("role binding writes in shared after the new create = %v, want none", got)
+	}
+	if got := filterMethod(fake.requestsOfPath(sharedPath), http.MethodGet); len(got) != 1 {
+		t.Errorf("reads of shared = %d, want 1 before the first write", len(got))
+	}
+}
+
+// TestWorkerWritesNoRoleBindingForAListerItemOfAnOlderNamespace checks a
+// lister item of p-alpha for a namespace that is created again in p-beta
+// after the list of the lister.
+func TestWorkerWritesNoRoleBindingForAListerItemOfAnOlderNamespace(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	created := tenantNamespace("shared", "p-beta")
+	created.Metadata.UID = "uid-shared-2"
+	fake.addNamespace(created)
+	for _, role := range accountRoles {
+		fake.addRoleBinding("shared", accountBinding("RoleBinding", roleBindingName(role), "shared",
+			role.clusterRole, acctCluster, "p-beta", "uid-beta", role))
+	}
+	syncer, _ := newAccountsSyncer(t, fake)
+	syncer.setAccounts(acctCluster, accountState{
+		projects:   []string{"p-acct"},
+		namespaces: map[string]string{"p-alpha": "uid-alpha", "p-beta": "uid-beta"},
+		settled:    map[string]string{},
+	})
+	syncer.setClusters(map[string]map[string]project{acctCluster: {
+		"p-alpha": {ID: acctCluster + ":p-alpha", ClusterID: acctCluster, Name: "p-alpha"},
+		"p-beta":  {ID: acctCluster + ":p-beta", ClusterID: acctCluster, Name: "p-beta"},
+	}})
+
+	work(t, syncer, patchItem{target: tenantNamespace("shared", "p-alpha"), origin: originProject})
+
+	if got := subjectNamespaces(t, fake, "shared"); len(got) != 0 {
+		t.Errorf("role binding writes in shared for the old lister item = %v, want none", got)
 	}
 }
 
