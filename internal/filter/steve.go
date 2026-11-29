@@ -248,7 +248,7 @@ type allowedSet struct {
 // answers false. A 429 of a fetch rate limit takes last, the set of the last
 // answer, so an open stream does not drop the events of the caller while
 // another caller empties the shared limit. allowedNamespace keeps each new
-// set in last.
+// set in last, and an empty set after a denial.
 func (s *Service) allowedNamespace(ctx context.Context, cluster string, header http.Header, last *allowedSet, name string, labels, annotations map[string]string) bool {
 	set, denied, err := s.allowed(ctx, cluster, header)
 	switch {
@@ -258,6 +258,7 @@ func (s *Service) allowedNamespace(ctx context.Context, cluster string, header h
 		throttled := denied.StatusCode == http.StatusTooManyRequests
 		_ = denied.Body.Close()
 		if !throttled {
+			*last = allowedSet{}
 			return false
 		}
 		set = *last

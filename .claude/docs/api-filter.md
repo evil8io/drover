@@ -30,7 +30,7 @@ The service handles two request patterns from a Rancher kubeconfig. With `--fano
    - A caller with a namespace outside its complete projects does not get a selector. A single label selector cannot match that namespace and the projects of the caller at the same time.
 
    The service keeps every Accept entry of the caller with the media type `application/json` in the new request, for example a table request from kubectl. It drops every other entry, for example protobuf or CBOR. When no entry remains, the service sets `application/json`.
-6. The service sends the new request to Rancher, and it streams the answer to the client. The event filter runs on every watch, also on a watch with a selector. The event filter passes an event when every namespace in the event is in the allowed set. It also passes an event when the project of the namespace, as item 4 gives it, is a complete project of the caller. The event filter drops every other `ADDED`, `MODIFIED`, or `DELETED` event. When the fetch of the allowed set gets a 429 error of a fetch rate limit, the event filter uses the last allowed set of the stream.
+6. The service sends the new request to Rancher, and it streams the answer to the client. The event filter runs on every watch, also on a watch with a selector. The event filter passes an event when every namespace in the event is in the allowed set. It also passes an event when the project of the namespace, as item 4 gives it, is a complete project of the caller. The event filter drops every other `ADDED`, `MODIFIED`, or `DELETED` event. When the fetch of the allowed set gets a 429 error of a fetch rate limit, the event filter uses the last allowed set of the stream. After a 401 or a 403 error of the fetch, that last set is empty.
 
    The event filter checks a `BOOKMARK` event with a name in the same way. It passes a `BOOKMARK` event without a name. It passes an `ERROR` event only when the object of the event is a `Status`. It drops an event of another type, and a value that is not a watch event.
 
@@ -247,7 +247,7 @@ A chunked watch stream of a client that does not read has the same problem. Afte
 
 For `--max-watches-per-caller` and `--fanout-max-inflight-per-caller`, a caller is one Rancher user, the user in the SelfSubjectReview of the caller. A user with more than one token is one caller. A ServiceAccount is one caller per cluster, by the subject in the payload of its token. The service does not verify that subject (see Logging). When the service cannot read the user, a caller is one credential.
 
-For `--fetch-rate-per-caller`, a caller is one credential until the first fetch of an allowed set with that credential. The service reads the user in that fetch. After that fetch, a caller is that user, as for the two flags above. The credential then takes the limit of the user, with the tokens that its first fetch took.
+For `--fetch-rate-per-caller`, a caller is one credential until the first fetch of an allowed set with that credential. The service reads the user in that fetch. After that fetch, a caller is that user, as for the two flags above. When the user does not have a limit yet, the limit of the credential becomes the limit of the user, with the tokens that the first fetch took.
 
 The upstream is the Rancher Service inside the cluster, for example `http://rancher.cattle-system.svc`. The public hostname is not a valid upstream, because the Gateway or the Ingress routes the filtered paths on that hostname back to the service.
 

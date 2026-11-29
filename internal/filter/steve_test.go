@@ -447,6 +447,33 @@ func TestAllowedSetFetchAnswers429WithoutAFreeSlot(t *testing.T) {
 	}
 }
 
+// TestAllowedNamespaceForgetsTheLastSetAfterADenial checks that the event
+// filter does not fall back to the set from before a 403 of the fetch when a
+// later fetch is throttled. A rate of 0.04 per second gives a burst of 1. One
+// cache TTL later, the next token is 10 s away, above fetchWaitCap.
+func TestAllowedNamespaceForgetsTheLastSetAfterADenial(t *testing.T) {
+	t.Parallel()
+	h := newHarnessOpt(t, listUpstream(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+	}, namespaceListHandler), func(cfg *Config) { cfg.FetchRatePerCaller = 0.04 })
+	ctx := context.Background()
+	last := allowedSet{names: []string{"a"}}
+
+	if h.svc.allowedNamespace(ctx, "c-1", callerHeader(), &last, "a", nil, nil) {
+		t.Fatal("allowedNamespace = true after a 403 of the fetch, want false")
+	}
+	if len(last.names) != 0 {
+		t.Errorf("last names = %v after a 403 of the fetch, want none", last.names)
+	}
+	h.clock.advance(defaultCacheTTL)
+	if h.svc.allowedNamespace(ctx, "c-1", callerHeader(), &last, "a", nil, nil) {
+		t.Error("allowedNamespace = true on a 429 after a 403, want false")
+	}
+	if got := h.upstream.countPath(stevePath); got != 1 {
+		t.Errorf("Steve requests = %d, want 1, the second fetch is throttled", got)
+	}
+}
+
 func TestNamespaceProject(t *testing.T) {
 	t.Parallel()
 	label := map[string]string{projectLabel: "p-1"}
