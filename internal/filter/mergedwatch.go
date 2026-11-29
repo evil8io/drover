@@ -892,6 +892,11 @@ func (m *watchMerge) readClientFrames(frames io.ReadCloser) {
 	for {
 		header, err := readFrameHeader(src)
 		if err != nil {
+			// The end of the frames of the client is the end of the
+			// connection, and not a fault of the stream.
+			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.ErrClosedPipe) {
+				m.end("ended a merged watch, because a client frame header is not valid")
+			}
 			return
 		}
 		if header.length > maxBuffer {

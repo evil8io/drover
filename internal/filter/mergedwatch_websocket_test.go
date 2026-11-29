@@ -390,6 +390,22 @@ func TestMergedWatchUpgradeDiscardsADataFrameOfTheClient(t *testing.T) {
 	}
 }
 
+// TestMergedWatchUpgradeEndsOnAFrameLengthThatIsNotValid checks that the
+// merge ends the stream on a client frame with a 64-bit length that has the
+// top bit set. RFC 6455 does not permit such a length.
+func TestMergedWatchUpgradeEndsOnAFrameLengthThatIsNotValid(t *testing.T) {
+	t.Parallel()
+	merge, _ := newFrameMerge(t)
+	frame := []byte{0x80 | opcodeText, 0x80 | 127, 0x80, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4}
+
+	merge.readClientFrames(&largestRead{frames: bytes.NewReader(frame)})
+	select {
+	case <-merge.stop:
+	default:
+		t.Error("the stream stayed open after a client frame with a length that is not valid")
+	}
+}
+
 // TestMergedWatchUpgradeEndsOnALargeControlFrameOfTheClient checks that the
 // merge ends the stream on a control frame above the payload limit of RFC
 // 6455, before it reads the payload.
