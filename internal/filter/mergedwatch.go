@@ -983,8 +983,8 @@ type openResult struct {
 // fan-out watch limit. Both ends send the ERROR event of expire first.
 //
 // An upstream watch goes on with the events of its namespace after the caller
-// loses that namespace, so the stream also ends when no re-read succeeds
-// within staleAfter. A re-read that is still open at that time fails. Each try
+// loses that namespace, so the stream also ends when the re-reads fail for
+// staleAfter. A re-read that is still open at that time fails. Each try
 // of addWatch runs in a goroutine of its own, because it waits for an
 // in-flight slot of the caller, and the clients of the caller can hold every
 // such slot.
@@ -1007,9 +1007,11 @@ func (s *Service) trackAllowedSet(ctx context.Context, req *http.Request, target
 	opened := make(chan openResult)
 
 	// The value of a tick is the time for which the ticker planned the tick,
-	// not the time of the receive. A bound from that value thus falls on a
-	// planned tick, and not one tick later.
-	stale := time.Now().Add(s.staleAfter)
+	// not the time of the receive. The stream ends after a failed re-read
+	// when the next tick is past stale. The re-read at the last tick before
+	// stale gets half a TTL, so one failed re-read does not end the stream.
+	budget := s.staleAfter + s.cache.ttl/2
+	stale := time.Now().Add(budget)
 	ticker := time.NewTicker(s.cache.ttl)
 	defer ticker.Stop()
 
@@ -1035,7 +1037,7 @@ func (s *Service) trackAllowedSet(ctx context.Context, req *http.Request, target
 		set, ok := s.trackedSet(readCtx, target.cluster, req.Header)
 		cancelRead()
 		if !ok {
-			if ctx.Err() == nil && !time.Now().Before(stale) {
+			if ctx.Err() == nil && !tick.Add(s.cache.ttl).Before(stale) {
 				merge.expire(serviceName+": the filter could not read the allowed namespaces of the caller",
 					"ended a merged watch, because the allowed namespaces of the caller could not be read",
 					"timeout", s.staleAfter.String())
@@ -1043,7 +1045,7 @@ func (s *Service) trackAllowedSet(ctx context.Context, req *http.Request, target
 			}
 			continue
 		}
-		stale = tick.Add(s.staleAfter)
+		stale = tick.Add(budget)
 		if slices.ContainsFunc(watched, func(name string) bool { return !slices.Contains(set.names, name) }) {
 			merge.expire(serviceName+": the caller lost a namespace of the merged watch",
 				"ended a merged watch, because the allowed namespaces of the caller changed")

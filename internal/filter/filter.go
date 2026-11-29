@@ -133,8 +133,8 @@ type Service struct {
 	fanoutConcurrency        int
 	inflight                 *inflightSlots
 	fanoutMaxWatchNamespaces int
-	// staleAfter is the time without a successful re-read of the allowed set
-	// after which a merged watch ends.
+	// staleAfter is the time after a successful re-read of the allowed set
+	// from which a failed re-read ends a merged watch.
 	staleAfter         time.Duration
 	mergedWriteTimeout time.Duration
 	closeWait          time.Duration

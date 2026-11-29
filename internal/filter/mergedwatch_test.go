@@ -1125,6 +1125,46 @@ func TestMergedWatchEndsWhenTheAllowedSetIsNotRead(t *testing.T) {
 	}
 }
 
+// TestMergedWatchStaysOpenAfterOneFailedReRead checks that one failed re-read
+// of the allowed set does not end the stream, when the next re-read succeeds.
+// The bound on the age of the allowed set keeps its default, two cache TTLs.
+func TestMergedWatchStaysOpenAfterOneFailedReRead(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+
+	var fail atomic.Bool
+	var fetches atomic.Int32
+	steve := func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		if fail.CompareAndSwap(true, false) {
+			errorStatus(w, r)
+			return
+		}
+		steveHandler("a")(w, r)
+	}
+	h := newHarnessOpt(t, collectionUpstream(steve, namespaceWatches(release, map[string][]string{"a": {podEvent("a")}})),
+		withFanout, func(cfg *Config) { cfg.CacheTTL = 100 * time.Millisecond })
+
+	_, reader := startMergedWatch(t, h, podsPath+"?watch=true")
+	if got := nextEvent(t, reader); got != podEvent("a") {
+		t.Fatalf("event = %q, want %q", got, podEvent("a"))
+	}
+
+	fail.Store(true)
+	before := fetches.Load()
+	h.clock.advance(time.Minute)
+	lines := readLine(reader)
+	if !waitFor(func() bool { return fetches.Load() >= before+2 || len(lines) > 0 }) {
+		t.Fatalf("re-reads after the failure = %d, want 2", fetches.Load()-before)
+	}
+	select {
+	case got := <-lines:
+		t.Fatalf("the stream gave %q with the error %v after one failed re-read, want an open stream", got.line, got.err)
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+
 // unreadMergedWatch opens a cluster-wide watch through RoundTrip, without a
 // connection, and returns the answer. The body is a pipe that the test does
 // not read, so a write of the merge waits until the write timeout.
