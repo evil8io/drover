@@ -654,6 +654,22 @@ func TestUpgradeDropsALargeEventOfANamespaceThatTheCallerCannotSee(t *testing.T)
 	}
 }
 
+// TestUpgradeDropsATableRowWithoutAnObject checks that a websocket namespace
+// watch drops a table row without an object, and goes on with the next event.
+func TestUpgradeDropsATableRowWithoutAnObject(t *testing.T) {
+	t.Parallel()
+	for _, subprotocol := range subprotocols {
+		t.Run(subprotocolName(subprotocol), func(t *testing.T) {
+			t.Parallel()
+			source := wsStream(subprotocol, []byte(tableEventWithoutObject), eventLine("a"))
+			h := newUpgradeHarness(t, bytes.NewReader(source), allowNames("a"), testMetrics(t), subprotocol)
+			if got := h.nextMessage(t, subprotocol); got != string(eventLine("a")) {
+				t.Errorf("message = %q, want only the event of a", got)
+			}
+		})
+	}
+}
+
 // TestUpgradePassesALargeEventOfTheCaller checks that an event above 1 MiB of
 // an allowed namespace reaches the caller as one message, with the event and
 // a newline.

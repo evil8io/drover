@@ -183,6 +183,73 @@ func TestEventFilterReadsEscapedKeys(t *testing.T) {
 	}
 }
 
+// TestEventFilterDecidesEachEventForm checks the decision of the event filter
+// for each form of a watch event. The filter decides as a struct decode of the
+// event into its type, kind, metadata, and rows does: an object or a row
+// without a name passes only in a BOOKMARK, and a value of another JSON kind
+// drops the event. A second metadata also drops the event.
+func TestEventFilterDecidesEachEventForm(t *testing.T) {
+	t.Parallel()
+	row := func(name string) string {
+		return `{"cells":["` + name + `"],"object":{"kind":"PartialObjectMetadata","metadata":{"name":"` + name + `"}}}`
+	}
+	table := func(rows string) string {
+		return `{"type":"ADDED","object":{"kind":"Table","apiVersion":"meta.k8s.io/v1","metadata":{"resourceVersion":"1"},` +
+			`"columnDefinitions":[],"rows":` + rows + `}}`
+	}
+	for _, test := range []struct {
+		name  string
+		event string
+		pass  bool
+	}{
+		{"an event without an object", `{"type":"ADDED"}`, false},
+		{"a null object", `{"type":"ADDED","object":null}`, false},
+		{"an object that is a number", `{"type":"ADDED","object":7}`, false},
+		{"an object that is a string", `{"type":"ADDED","object":"a"}`, false},
+		{"metadata that is a number", `{"type":"ADDED","object":{"metadata":7}}`, false},
+		{"a kind that is a number", `{"type":"ADDED","object":{"kind":7,"metadata":{"name":"a"}}}`, false},
+		{"metadata twice", `{"type":"ADDED","object":{"metadata":{"name":"secret"},"metadata":{"name":"a"}}}`, false},
+		{"a table without rows", table(`[]`), true},
+		{"a table with null rows", table(`null`), true},
+		{"a table whose rows are not an array", table(`{}`), false},
+		{"a table with allowed rows", table(`[` + row("a") + `,` + row("b") + `]`), true},
+		{"a table with a hidden row", table(`[` + row("a") + `,` + row("secret") + `]`), false},
+		{"a table row with a null object", table(`[{"cells":["secret"],"object":null}]`), false},
+		{"a table row without an object", table(`[{"cells":["secret"]}]`), false},
+		{"a table row with an empty object", table(`[{"cells":["secret"],"object":{}}]`), false},
+		{"a table row that is not an object", table(`["secret"]`), false},
+		{"a table row with metadata twice", table(`[{"object":{"metadata":{"name":"secret"},"metadata":{"name":"a"}}}]`), false},
+		{"a PartialObjectMetadata of an allowed name", `{"type":"MODIFIED","object":{"kind":"PartialObjectMetadata",` +
+			`"apiVersion":"meta.k8s.io/v1","metadata":{"name":"a"}}}`, true},
+		{"a PartialObjectMetadata of a hidden name", `{"type":"MODIFIED","object":{"kind":"PartialObjectMetadata",` +
+			`"apiVersion":"meta.k8s.io/v1","metadata":{"name":"secret"}}}`, false},
+		{"a PartialObjectMetadataList", `{"type":"ADDED","object":{"kind":"PartialObjectMetadataList","apiVersion":"meta.k8s.io/v1",` +
+			`"metadata":{"resourceVersion":"1"},"items":[{"metadata":{"name":"secret"}}]}}`, false},
+		{"a BOOKMARK without a name", `{"type":"BOOKMARK","object":{"kind":"Namespace","apiVersion":"v1","metadata":{"resourceVersion":"5"}}}`, true},
+		{"a BOOKMARK with a null object", `{"type":"BOOKMARK","object":null}`, true},
+		{"a BOOKMARK of a hidden name", `{"type":"BOOKMARK","object":{"kind":"Namespace","metadata":{"name":"secret"}}}`, false},
+		{"a BOOKMARK whose object is a number", `{"type":"BOOKMARK","object":7}`, false},
+		{"an ERROR with a Status", `{"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","status":"Failure","code":410}}`, true},
+		{"an ERROR with a Namespace", `{"type":"ERROR","object":{"kind":"Namespace","metadata":{"name":"a"}}}`, false},
+		{"an event of an unknown type", `{"type":"SYNC","object":{"metadata":{"name":"a"}}}`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			events, _, _ := countingEvents(test.event, projectFilter("a", "b"))
+			blocks, pass, err := events.next()
+			if err != nil {
+				t.Fatalf("next: %v", err)
+			}
+			if pass != test.pass {
+				t.Errorf("pass = %v, want %v", pass, test.pass)
+			}
+			if pass && string(bytes.Join(blocks, nil)) != test.event {
+				t.Errorf("the kept event = %q, want %q", bytes.Join(blocks, nil), test.event)
+			}
+		})
+	}
+}
+
 // TestNamespaceWatchEndsOnALostEventThatPasses checks that a chunked
 // namespace watch ends after the ERROR event with the Status 410 Expired,
 // when an event of a project of the caller is above maxUndecidedEvent before

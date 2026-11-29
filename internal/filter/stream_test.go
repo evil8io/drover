@@ -459,6 +459,41 @@ func TestWatchDropsAnEventWhoseProjectAnnotationDisagreesWithItsLabel(t *testing
 	}
 }
 
+// tableEventWithoutObject is the ADDED event of a table watch with
+// includeObject=None: its row has the cells of the namespace hidden, and no
+// object.
+const tableEventWithoutObject = `{"type":"ADDED","object":{"kind":"Table","apiVersion":"meta.k8s.io/v1","metadata":{"resourceVersion":"1"},` +
+	`"columnDefinitions":[],"rows":[{"cells":["hidden","Active","1d"],"object":null}]}}` + "\n"
+
+// TestWatchDropsATableRowWithoutAnObject checks that a watch without a
+// selector drops a table row without an object. The caller has a namespace
+// outside its complete projects, so its watch has no selector, and the row
+// can be of any namespace of the cluster.
+func TestWatchDropsATableRowWithoutAnObject(t *testing.T) {
+	t.Parallel()
+	allowed := string(eventLine("a"))
+	h := newHarness(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "a"}, steveNamespace{name: "b", project: "p-1"}),
+		projectsHandler("p-1"),
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", jsonContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, tableEventWithoutObject+allowed)
+		},
+	))
+	h.upstream.setProjectNamespaces(steveNamespace{name: "b", project: "p-1"})
+	header := callerHeader()
+	header.Set("Accept", "application/json;as=Table;v=v1;g=meta.k8s.io")
+
+	resp, body := h.do(t, h.request(t, http.MethodGet, listPath+"?watch=true&includeObject=None", nil, header))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if string(body) != allowed {
+		t.Errorf("body = %q, want only the event of a %q", body, allowed)
+	}
+}
+
 // TestWatchKeepsTheProjectSelectorWhenANamespaceOfAnotherProjectHasItsLabel
 // checks that a namespace with the label of p-v, and the annotation of
 // another project, does not make p-v incomplete. The watch of a member of p-v

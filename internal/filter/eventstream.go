@@ -382,10 +382,12 @@ type eventMetadata struct {
 	label       string
 	annotation  string
 	// nameAllowed is true once the name alone passes allow. done is true at
-	// the end of the metadata. allowed is the decision of allow then.
+	// the end of the metadata. allowed is the decision of allow then. invalid
+	// is true for metadata that is neither an object nor null.
 	nameAllowed bool
 	done        bool
 	allowed     bool
+	invalid     bool
 }
 
 // eventState is what the event filter knows of the event that it reads.
@@ -395,6 +397,12 @@ type eventState struct {
 	object              eventMetadata
 	row                 eventMetadata
 	rowsFailed          bool
+	// objectInvalid marks an event that a struct decode of the event rejects,
+	// or that has a second metadata. metadataRead and rowRead mark the read of
+	// the metadata of the object and of the current row.
+	objectInvalid bool
+	metadataRead  bool
+	rowRead       bool
 
 	blocks  [][]byte
 	size    int
@@ -505,7 +513,11 @@ func (e *namespaceEvents) readEvent() error {
 			e.update()
 			return err
 		case "object":
-			return e.scan.objectValue(e.readObject)
+			ok, err := e.valueOrNull('{', func() error { return e.scan.walkObject(e.readObject) })
+			if !ok {
+				e.invalidate()
+			}
+			return err
 		}
 		return e.scan.skipValue()
 	})
@@ -515,36 +527,98 @@ func (e *namespaceEvents) readEvent() error {
 func (e *namespaceEvents) readObject(key string) error {
 	switch key {
 	case "kind":
-		kind, _, err := e.scan.stringValue()
+		kind, ok, err := e.scan.stringValue()
 		e.cur.kind, e.cur.kindKnown = kind, true
+		e.cur.objectInvalid = e.cur.objectInvalid || !ok
 		e.update()
 		return err
 	case "metadata":
+		if e.cur.metadataRead {
+			e.invalidate()
+			return e.scan.skipValue()
+		}
+		e.cur.metadataRead = true
 		return e.readMetadata(&e.cur.object)
 	case "rows":
-		return e.scan.arrayValue(func() error {
-			return e.scan.objectValue(func(key string) error {
-				if key != "object" {
-					return e.scan.skipValue()
-				}
-				return e.scan.objectValue(func(key string) error {
-					if key != "metadata" {
-						return e.scan.skipValue()
-					}
-					e.cur.row = eventMetadata{}
-					if err := e.readMetadata(&e.cur.row); err != nil {
-						return err
-					}
-					if !e.cur.row.allowed {
-						e.cur.rowsFailed = true
-						e.update()
-					}
-					return nil
-				})
-			})
-		})
+		ok, err := e.valueOrNull('[', func() error { return e.scan.arrayValue(e.readRow) })
+		if !ok {
+			e.failRows()
+		}
+		return err
 	}
 	return e.scan.skipValue()
+}
+
+// readRow reads one row of a table event. The row passes only when its object
+// has one metadata that passes allow. A row without such metadata fails, for
+// example a row of a watch with includeObject=None, because the filter cannot
+// check its cells.
+func (e *namespaceEvents) readRow() error {
+	e.cur.row, e.cur.rowRead = eventMetadata{}, false
+	ok, err := e.valueOrNull('{', func() error { return e.scan.walkObject(e.readRowMember) })
+	if err != nil {
+		return err
+	}
+	if !ok || !e.cur.rowRead || e.cur.row.invalid || !e.cur.row.allowed {
+		e.failRows()
+	}
+	return nil
+}
+
+// readRowMember reads one member of a row of a table event.
+func (e *namespaceEvents) readRowMember(key string) error {
+	if key != "object" {
+		return e.scan.skipValue()
+	}
+	ok, err := e.valueOrNull('{', func() error { return e.scan.walkObject(e.readRowObject) })
+	if !ok {
+		e.failRows()
+	}
+	return err
+}
+
+// readRowObject reads one member of the object of a row. A second metadata
+// fails the row.
+func (e *namespaceEvents) readRowObject(key string) error {
+	if key != "metadata" {
+		return e.scan.skipValue()
+	}
+	if e.cur.rowRead {
+		e.failRows()
+		return e.scan.skipValue()
+	}
+	e.cur.rowRead = true
+	return e.readMetadata(&e.cur.row)
+}
+
+// valueOrNull reads the value at the scanner with read when the value starts
+// with open, and skips a null. It reports false for any other value, because
+// a struct decode of the event rejects such a value.
+func (e *namespaceEvents) valueOrNull(open byte, read func() error) (bool, error) {
+	c, err := e.scan.peek()
+	if err != nil {
+		return false, err
+	}
+	switch c {
+	case open:
+		return true, read()
+	case 'n':
+		return true, e.scan.skipValue()
+	}
+	return false, e.scan.skipValue()
+}
+
+// invalidate marks the current event as an event that does not pass.
+func (e *namespaceEvents) invalidate() {
+	e.cur.objectInvalid = true
+	e.update()
+}
+
+// failRows marks the current table event as an event with a row that does
+// not pass.
+func (e *namespaceEvents) failRows() {
+	e.cur.rowsFailed = true
+	e.update()
 }
 
 // readMetadata reads the metadata object at the scanner into meta. It asks
@@ -552,7 +626,20 @@ func (e *namespaceEvents) readObject(key string) error {
 // an allowed name. It asks about the project values at the end of the
 // metadata.
 func (e *namespaceEvents) readMetadata(meta *eventMetadata) error {
-	err := e.scan.objectValue(func(key string) error {
+	ok, err := e.valueOrNull('{', func() error { return e.scan.walkObject(e.metadataMember(meta)) })
+	if err != nil {
+		return err
+	}
+	meta.done, meta.invalid = true, !ok
+	meta.allowed = ok && !meta.nameTooLong && (meta.nameAllowed || e.allow(meta.name, meta.label, meta.annotation))
+	e.update()
+	return nil
+}
+
+// metadataMember returns the member function that reads one member of the
+// metadata into meta.
+func (e *namespaceEvents) metadataMember(meta *eventMetadata) func(key string) error {
+	return func(key string) error {
 		switch key {
 		case "name":
 			name, ok, err := e.scan.stringValue()
@@ -565,14 +652,7 @@ func (e *namespaceEvents) readMetadata(meta *eventMetadata) error {
 			return e.scan.objectValue(e.projectValue(&meta.annotation))
 		}
 		return e.scan.skipValue()
-	})
-	if err != nil {
-		return err
 	}
-	meta.done = true
-	meta.allowed = !meta.nameTooLong && (meta.nameAllowed || e.allow(meta.name, meta.label, meta.annotation))
-	e.update()
-	return nil
 }
 
 // projectValue returns the member function that reads the value of the key
@@ -600,6 +680,9 @@ func (e *namespaceEvents) update() {
 // filter read so far.
 func (e *namespaceEvents) dropsNow() bool {
 	c := &e.cur
+	if c.objectInvalid || c.object.invalid {
+		return true
+	}
 	if !c.typKnown {
 		return false
 	}
@@ -653,6 +736,9 @@ func (e *namespaceEvents) likelyPasses() bool {
 // an event of an unknown type, because it cannot check what it contains.
 func (e *namespaceEvents) passes() bool {
 	c := &e.cur
+	if c.objectInvalid || c.object.invalid {
+		return false
+	}
 	switch c.typ {
 	case watchAdded, watchModified, watchDeleted, watchBookmark:
 		if c.kind == tableKind {
