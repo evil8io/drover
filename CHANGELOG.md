@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.32.0](https://github.com/evil8io/drover/compare/v0.31.1...v0.32.0) (2026-11-29)
+
+
+### Features
+
+* **api-filter:** add flags for the limits on the upstream connections of merged watches ([608f656](https://github.com/evil8io/drover/commit/608f656a0cb93662b3a444e8dc883065d21565ce))
+* set a soft memory limit of the Go runtime from the memory limit of the cgroup ([bf0f9ab](https://github.com/evil8io/drover/commit/bf0f9abd0a00021dd418a9d6e3c8b6a778eb12a8))
+
+
+### Bug Fixes
+
+* **api-filter:** bound the event data and the upstream connections of merged watches ([608f656](https://github.com/evil8io/drover/commit/608f656a0cb93662b3a444e8dc883065d21565ce))
+* **api-filter:** bound the memory of the allowed-set fetches and of the namespace watch events ([bf0f9ab](https://github.com/evil8io/drover/commit/bf0f9abd0a00021dd418a9d6e3c8b6a778eb12a8))
+* **api-filter:** close the client connection of a watch stream 5 s after the stream ends ([608f656](https://github.com/evil8io/drover/commit/608f656a0cb93662b3a444e8dc883065d21565ce))
+* **api-filter:** discard the data frames of a merged watch client and refuse a control frame above 125 bytes ([608f656](https://github.com/evil8io/drover/commit/608f656a0cb93662b3a444e8dc883065d21565ce))
+* **api-filter:** end a merged watch when its allowed set is not read again for four cache TTLs ([608f656](https://github.com/evil8io/drover/commit/608f656a0cb93662b3a444e8dc883065d21565ce))
+* **api-filter:** end a namespace watch when its allowed set cannot be read again ([bf0f9ab](https://github.com/evil8io/drover/commit/bf0f9abd0a00021dd418a9d6e3c8b6a778eb12a8))
+* **api-filter:** limit the allowed-set fetches and the fetch slots per user, and cache a denied fetch ([bf0f9ab](https://github.com/evil8io/drover/commit/bf0f9abd0a00021dd418a9d6e3c8b6a778eb12a8))
+* **api-filter:** log no websocket header value of an upstream answer ([608f656](https://github.com/evil8io/drover/commit/608f656a0cb93662b3a444e8dc883065d21565ce))
+* **api-filter:** take the project of a namespace from its project annotation ([bf0f9ab](https://github.com/evil8io/drover/commit/bf0f9abd0a00021dd418a9d6e3c8b6a778eb12a8))
+* **deps:** update golang.org/x/net to v0.62.0 ([#184](https://github.com/evil8io/drover/issues/184)) ([4104ff2](https://github.com/evil8io/drover/commit/4104ff228946d116b4a1c17ff528e336af439897))
+* **project-sync:** delete a login role or a credential role only when it is an object of the service ([e636f44](https://github.com/evil8io/drover/commit/e636f4445cfc6b4bb54b1da98664ef1da4024474))
+* **project-sync:** read a namespace again before a role binding write from an older list ([e636f44](https://github.com/evil8io/drover/commit/e636f4445cfc6b4bb54b1da98664ef1da4024474))
+* **project-sync:** treat a display name or a copied value above 4096 bytes as absent ([e636f44](https://github.com/evil8io/drover/commit/e636f4445cfc6b4bb54b1da98664ef1da4024474))
+* **project-sync:** write no OpenBao role or policy of another writer, and no login role without a policy of the service ([e636f44](https://github.com/evil8io/drover/commit/e636f4445cfc6b4bb54b1da98664ef1da4024474))
+* **project-sync:** write the role bindings again when a namespace is moved back to its project ([e636f44](https://github.com/evil8io/drover/commit/e636f4445cfc6b4bb54b1da98664ef1da4024474))
+* **rotate-token:** write the token Secret only when no other run changed it after the read ([#186](https://github.com/evil8io/drover/issues/186)) ([3013e27](https://github.com/evil8io/drover/commit/3013e27c0b8a612de60d722ba493da53bedcb8ee))
+
 ## [0.31.1](https://github.com/evil8io/drover/compare/v0.31.0...v0.31.1) (2026-11-25)
 
 
