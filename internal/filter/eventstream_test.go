@@ -149,6 +149,12 @@ func TestEventFilterReportsAnEventAboveTheLimit(t *testing.T) {
 	}
 }
 
+// jsonEscape returns the JSON escape of r: a backslash, the letter u, and the
+// code of r in four hex digits.
+func jsonEscape(r rune) string {
+	return fmt.Sprintf(`\u%04x`, r)
+}
+
 // TestEventFilterReadsEscapedKeys checks that the filter compares a key after
 // it decodes its escapes, and that it compares the key exactly.
 func TestEventFilterReadsEscapedKeys(t *testing.T) {
@@ -160,7 +166,11 @@ func TestEventFilterReadsEscapedKeys(t *testing.T) {
 	}{
 		{"an escaped slash", `{"type":"ADDED","object":{"metadata":{"name":"x","labels":{"field.cattle.io\/projectId":"p-1"},` +
 			`"annotations":{"field.cattle.io\/projectId":"c-1:p-1"}}}}`, true},
-		{"a unicode escape", `{"type":"ADDED","object":{"metadata":{"name":"a"}}}`, true},
+		{"a unicode escape", `{"type":"ADDED","object":{"met` + jsonEscape('a') + `data":{"n` + jsonEscape('a') + `me":"` +
+			jsonEscape('a') + `"}}}`, true},
+		{"a unicode escape of a slash", `{"type":"ADDED","object":{"metadata":{"name":"x","labels":{"field.cattle.io` + jsonEscape('/') +
+			`projectId":"p-1"},"annotations":{"field.cattle.io` + jsonEscape('/') + `projectId":"c-1:p-1"}}}}`, true},
+		{"a unicode escape of a hidden name", `{"type":"ADDED","object":{"metadata":{"name":"s` + jsonEscape('e') + `cret"}}}`, false},
 		{"a key in another case", `{"type":"ADDED","object":{"metadata":{"name":"x","labels":{"field.cattle.io/projectid":"p-1"},` +
 			`"annotations":{"field.cattle.io/projectid":"c-1:p-1"}}}}`, false},
 		{"values of other kinds", `{"type":"ADDED","extra":[1,-2.5e3,true,false,null,{"a":["}"]}],"object":{"spec":{"finalizers":["\"x\\\\"]},` +
