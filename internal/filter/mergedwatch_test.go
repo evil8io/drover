@@ -1293,12 +1293,22 @@ func TestMergedWatchEventSlotsBoundTheEventsOfAClientThatDoesNotRead(t *testing.
 	release := make(chan struct{})
 	defer close(release)
 
+	// Each upstream watch sends its event after the gate opens, so the
+	// writes of the first streams do not end before the last stream opens.
+	gate := make(chan struct{})
 	var ended atomic.Int32
 	h := newHarnessOpt(t, collectionUpstream(steveHandler("a", "b", "c"), func(w http.ResponseWriter, r *http.Request) {
 		namespace, _, _ := splitNamespaced(r.URL.Path)
 		w.Header().Set("Content-Type", jsonContentType)
 		w.WriteHeader(http.StatusOK)
-		writeWatchLines(w, []string{podEvent(namespace)})
+		writeWatchLines(w, nil)
+		select {
+		case <-gate:
+			writeWatchLines(w, []string{podEvent(namespace)})
+		case <-r.Context().Done():
+			ended.Add(1)
+			return
+		}
 		select {
 		case <-r.Context().Done():
 			ended.Add(1)
@@ -1314,6 +1324,7 @@ func TestMergedWatchEventSlotsBoundTheEventsOfAClientThatDoesNotRead(t *testing.
 	for range streams {
 		unreadMergedWatch(t, h, callerHeader())
 	}
+	close(gate)
 
 	caller := slotCaller("c-1", allowedSet{user: callerUsername}, callerHeader())
 	most := 0
