@@ -242,6 +242,79 @@ func TestMergedWatchUpgradeAnswersPingWithPong(t *testing.T) {
 	}
 }
 
+// largestRead is the frames of a client, and the largest buffer that a read
+// of them gets.
+type largestRead struct {
+	frames io.Reader
+	most   int
+}
+
+func (l *largestRead) Read(p []byte) (int, error) {
+	l.most = max(l.most, len(p))
+	return l.frames.Read(p)
+}
+
+func (l *largestRead) Close() error { return nil }
+
+// newFrameMerge returns an upgraded merge that is not registered, and a
+// reader of the frames that the merge writes to its client.
+func newFrameMerge(t *testing.T) (*watchMerge, *bufio.Reader) {
+	t.Helper()
+	h := newHarnessOpt(t, namespaceListHandler, withFanout)
+	reader, writer := io.Pipe()
+	t.Cleanup(func() { _ = reader.Close() })
+	merge := &watchMerge{svc: h.svc, cluster: "c-1", resource: "pods", writer: writer, upgraded: true, stop: make(chan struct{})}
+	return merge, bufio.NewReader(reader)
+}
+
+// TestMergedWatchUpgradeDiscardsADataFrameOfTheClient checks that the merge
+// reads the payload of a data frame of the client in small parts, not into a
+// buffer of the length that the client gives, and that the stream goes on.
+func TestMergedWatchUpgradeDiscardsADataFrameOfTheClient(t *testing.T) {
+	t.Parallel()
+	merge, reader := newFrameMerge(t)
+	frames := &largestRead{frames: bytes.NewReader(append(
+		wsMaskedFrame(opcodeText, [4]byte{1, 2, 3, 4}, bytes.Repeat([]byte("x"), maxBuffer)),
+		wsMaskedFrame(opcodePing, [4]byte{5, 6, 7, 8}, []byte("keepalive"))...,
+	))}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		merge.readClientFrames(frames)
+	}()
+
+	frame := nextFrame(t, reader)
+	if frame.opcode != opcodePong || string(frame.payload) != "keepalive" {
+		t.Errorf("frame = %+v, want the pong frame after the data frame", frame)
+	}
+	<-done
+	if limit := 64 << 10; frames.most > limit {
+		t.Errorf("largest read of the client frames = %d bytes, want at most %d", frames.most, limit)
+	}
+}
+
+// TestMergedWatchUpgradeEndsOnALargeControlFrameOfTheClient checks that the
+// merge ends the stream on a control frame above the payload limit of RFC
+// 6455, before it reads the payload.
+func TestMergedWatchUpgradeEndsOnALargeControlFrameOfTheClient(t *testing.T) {
+	t.Parallel()
+	merge, _ := newFrameMerge(t)
+	frames := &largestRead{frames: bytes.NewReader(
+		wsMaskedFrame(opcodePing, [4]byte{5, 6, 7, 8}, bytes.Repeat([]byte("x"), maxBuffer)),
+	)}
+
+	merge.readClientFrames(frames)
+	select {
+	case <-merge.stop:
+	default:
+		t.Error("the stream stayed open after a control frame above the limit")
+	}
+	if limit := 64 << 10; frames.most > limit {
+		t.Errorf("largest read of the client frames = %d bytes, want at most %d", frames.most, limit)
+	}
+}
+
 // TestMaxWatchesPerCallerCapsAnUpgradedMergedWatch checks that an upgraded
 // merged watch holds a slot of its caller while it runs, and that the end of
 // the stream frees the slot.

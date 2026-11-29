@@ -632,6 +632,12 @@ func (m *watchMerge) finishOnEnd(ctx context.Context) {
 // merge. A close frame ends the merged stream, and a ping frame gets a pong.
 // The merge answers both itself, because it has no upstream connection that
 // answers them.
+//
+// A watch client sends no data, so the merge discards the payload of a data
+// frame without a buffer of its length. It ends the stream on a control frame
+// above the limit of RFC 6455, before it reads the payload. The client sets
+// the length of a frame, so a buffer of that length is memory that the client
+// chooses.
 func (m *watchMerge) readClientFrames(frames io.ReadCloser) {
 	defer func() { _ = frames.Close() }()
 
@@ -645,6 +651,16 @@ func (m *watchMerge) readClientFrames(frames io.ReadCloser) {
 			m.end("ended a merged watch, because a client frame is above the buffer limit")
 			return
 		}
+		if header.opcode < opcodeClose {
+			if _, err := io.CopyN(io.Discard, src, int64(header.length)); err != nil {
+				return
+			}
+			continue
+		}
+		if header.length > maxControlPayload {
+			m.end("ended a merged watch, because a client control frame is above the payload limit")
+			return
+		}
 		payload := make([]byte, header.length)
 		if _, err := io.ReadFull(src, payload); err != nil {
 			return
@@ -654,9 +670,7 @@ func (m *watchMerge) readClientFrames(frames io.ReadCloser) {
 			m.end("ended a merged watch, because the client closed the connection")
 			return
 		case opcodePing:
-			if header.length <= maxControlPayload {
-				_ = m.writeRaw(controlFrame(opcodePong, unmask(payload, header)))
-			}
+			_ = m.writeRaw(controlFrame(opcodePong, unmask(payload, header)))
 		}
 	}
 }
