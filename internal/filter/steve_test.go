@@ -587,6 +587,36 @@ func TestAllowedSetFetchGivesItsRateTokensBackWithoutASlot(t *testing.T) {
 	}
 }
 
+// TestReReadWithoutASlotGivesNoSharedTokenBack checks that a re-read of an
+// open watch, which skips the shared fetch limit, does not add a token to that
+// limit when it does not get a fetch slot. A shared rate of 0.1 per second
+// gives a burst of 1, which the first fetch takes.
+func TestReReadWithoutASlotGivesNoSharedTokenBack(t *testing.T) {
+	t.Parallel()
+	h := newHarnessOpt(t, listUpstream(steveHandler("a"), namespaceListHandler), func(cfg *Config) { cfg.FetchRate = 0.1 })
+	h.svc.fetchSlotWait = time.Millisecond
+	ctx := context.Background()
+	if _, denied, err := h.svc.allowed(ctx, "c-1", http.Header{"Authorization": []string{"Bearer first"}}); denied != nil || err != nil {
+		t.Fatalf("first fetch: denied=%v err=%v", denied, err)
+	}
+
+	for range maxParallelFetches {
+		h.svc.fetchSlots.global <- struct{}{}
+	}
+	_, denied, err := h.svc.allowed(withoutSharedFetchLimit(ctx), "c-1", http.Header{"Authorization": []string{"Bearer reread"}})
+	if err != nil || denied == nil || denied.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("re-read without a slot: denied=%v err=%v, want 429", denied, err)
+	}
+	for range maxParallelFetches {
+		<-h.svc.fetchSlots.global
+	}
+
+	set, denied, err := h.svc.allowed(ctx, "c-1", http.Header{"Authorization": []string{"Bearer third"}})
+	if err != nil || denied == nil || denied.StatusCode != http.StatusTooManyRequests || set.throttled != limitShared {
+		t.Errorf("fetch after the re-read: throttled=%q denied=%v err=%v, want the 429 of the empty shared limit", set.throttled, denied, err)
+	}
+}
+
 // TestCallerLimitersStayBounded checks that more callers than the cache bound
 // leave that count of limiters per caller, and that the limiter with the
 // oldest refill goes first. Each fetch resolves the user of its token, so the

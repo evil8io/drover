@@ -445,7 +445,8 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 		if throttled, err := s.waitFetch(ctx, callerLimit, limitCaller); throttled != nil || err != nil {
 			return allowedSet{throttled: limitCaller}, throttled, err
 		}
-		if sharedFetchLimited(ctx) {
+		shared := sharedFetchLimited(ctx)
+		if shared {
 			if throttled, err := s.waitFetch(ctx, s.limiter, limitShared); throttled != nil || err != nil {
 				return allowedSet{throttled: limitShared}, throttled, err
 			}
@@ -466,7 +467,9 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 		slot := s.callers.key(caller)
 		if throttled, err := s.takeFetchSlot(ctx, slot); throttled != nil || err != nil {
 			callerLimit.giveBack()
-			s.limiter.giveBack()
+			if shared {
+				s.limiter.giveBack()
+			}
 			return allowedSet{throttled: limitParallel}, throttled, err
 		}
 		defer s.fetchSlots.release(slot)
