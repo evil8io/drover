@@ -330,7 +330,35 @@ func TestWatchEndsWhenTheLimitOfTheCallerStaysEmpty(t *testing.T) {
 
 	wantExpiredEvent(t, nextEvent(t, reader), "the allowed namespaces of the caller changed")
 	wantCleanEnd(t, reader, "the stream stayed open while the limit of the caller had no token")
-	wantLog(t, h, "ended a namespace watch, because the fetch limit of the caller has no token", "cluster=c-1")
+	wantLog(t, h, "ended a namespace watch, because the allowed-set fetch answered 429", "cluster=c-1", "limit=caller")
+}
+
+// TestWatchEndsWhenTheFetchSlotsStayFull checks that the tracker ends the
+// stream after the ERROR event with the Status 410 Expired, when its re-read
+// gets a 429 of the fetch slots and the last set of the stream is older than
+// two cache TTLs. The fetches of other callers can hold every fetch slot. The
+// event filter then drops each event, and without the end the client does
+// not learn that its view is stale.
+func TestWatchEndsWhenTheFetchSlotsStayFull(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+	h := newHarnessOpt(t, listUpstream(steveHandler("a"), openWatch(release)), shortTTL)
+	h.svc.fetchSlotWait = 50 * time.Millisecond
+	reader := startWatch(t, h)
+
+	for i := range maxParallelFetches {
+		caller := fmt.Sprintf("other-%d", i/maxParallelFetchesPerCaller)
+		if !h.svc.fetchSlots.acquire(t.Context(), caller) {
+			t.Fatal("take a fetch slot for another caller")
+		}
+		defer h.svc.fetchSlots.release(caller)
+	}
+	h.clock.advance(3 * defaultCacheTTL)
+
+	wantExpiredEvent(t, nextEvent(t, reader), "the allowed namespaces of the caller changed")
+	wantCleanEnd(t, reader, "the stream stayed open while every fetch slot was taken")
+	wantLog(t, h, "ended a namespace watch, because the allowed-set fetch answered 429", "cluster=c-1", "limit=parallel")
 }
 
 // laterEventWatch answers a watch with a BOOKMARK event, and with the event
