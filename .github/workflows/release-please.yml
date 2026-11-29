@@ -7,6 +7,8 @@ on:
 
 concurrency: release-please
 
+permissions: {}
+
 jobs:
   release:
     runs-on: ubuntu-latest
