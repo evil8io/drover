@@ -36,7 +36,7 @@ The service handles two request patterns from a Rancher kubeconfig. With `--fano
 
    A server-side table event has one row per namespace, and the event filter checks the name and the labels of each row. For a watch without a selector, the event filter is the only check. For a watch with a selector, the event filter is a second check after the selector.
 
-   The event filter reads each event with a read buffer of 4 KiB. It does not decode the labels or the annotations into memory. It keeps the bytes of an event only while the event can pass. It decides at the name of the namespace or at the end of its metadata. An event of a namespace that the caller cannot see thus costs at most 32 KiB of its start. For an event that passes and is larger than 32 KiB, the service takes an event slot of the merged watches, see Merged watch. It keeps the slot until the client takes the event. A client that does not take such an event within 30 s loses its stream.
+   The event filter reads each event with a read buffer of 4 KiB. It does not decode the labels or the annotations into memory. It keeps the bytes of an event only while the event can pass. It decides at the name of the namespace or at the end of its metadata. For an event that is larger than 32 KiB before that decision, the service takes an event slot of the merged watches, see Merged watch. Without a free slot, the stream waits for one. The service frees the slot when it drops the event, or when the client takes the event. A client that does not take such an event within 30 s loses its stream.
 
 A request is a watch when its `watch` parameter is present with a value other than `0` or `false`. The API server reads the parameter in the same way. The answer to a watch request is a stream over chunked HTTP, or over a websocket connection after a protocol switch. When Rancher grants a namespace to the caller after the start of the watch, the namespace becomes visible in one of three ways:
 
@@ -82,7 +82,7 @@ The service ends the stream after an `ERROR` event in the cases below. The event
 - The query of the client contains a `labelSelector` or a `fieldSelector`, in the same cases. The service does not apply that selector to an event of its own.
 - The allowed set of a watch with a selector changes, and the new set needs a watch without a selector.
 - The request for the new upstream watch gets a status other than 200, or other than 101 on a websocket connection.
-- An event of a namespace of the caller is larger than 3 MiB. The service also ends the stream when the event passes only through a complete project and has more than 32 KiB before its project annotation. The event filter does not keep the start of such an event, because it does not know that the event passes there. This applies to a new namespace whose name is not in the allowed set yet.
+- An event of a namespace of the caller is larger than 3 MiB. The event filter does not keep the start of such an event when the event passes only through a complete project. The reason is that the filter knows the decision only at the project annotation. This applies to a new namespace whose name is not in the allowed set yet.
 - The caller does not have a free token for the new upstream watch.
 - The last allowed set of the stream is older than two cache TTLs. The re-read then gets a 429 error of the fetch rate limit per caller.
 

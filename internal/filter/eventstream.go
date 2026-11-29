@@ -11,11 +11,10 @@ const (
 	// eventScanBuffer is the read buffer of the event filter of one namespace
 	// watch.
 	eventScanBuffer = 4 << 10
-	// maxUndecidedEvent is the most bytes of the start of an event that the
-	// event filter of a namespace watch keeps before its decision. The filter
-	// decides at the name of the namespace or at the end of its metadata. An
-	// event of a namespace that the caller cannot see thus costs at most
-	// these bytes and the read buffer. It does not take an event slot.
+	// maxUndecidedEvent is the most bytes of an event that the event filter
+	// of a namespace watch keeps without an event slot. The filter decides at
+	// the end of the metadata of the namespace, so a larger event holds a
+	// slot until that decision.
 	maxUndecidedEvent = 32 << 10
 	// maxEventString is the longest string that the event filter reads as
 	// text: a key, the type, the kind, the name, or a project value. A longer
@@ -24,7 +23,7 @@ const (
 )
 
 // errLostEvent marks an event that passes after the filter dropped its start,
-// because the start was above maxUndecidedEvent before the decision.
+// because the start was above the size limit of an event before the decision.
 var errLostEvent = errors.New("an event of a namespace of the caller is above the size limit before its project annotation")
 
 // eventScanner reads a stream of watch events with a fixed read buffer. It
@@ -413,9 +412,9 @@ type eventState struct {
 
 // namespaceEvents reads the events of one namespace watch, and decides for
 // each event whether it passes allow. It keeps the bytes of an event only
-// while the event can pass. For an event that passes and is above
-// maxUndecidedEvent, it holds an event slot from takeSlot until release. The
-// bytes of an event are at most limit.
+// while the event can pass. For an event above maxUndecidedEvent, it holds an
+// event slot from takeSlot until the drop or until release. The bytes of an
+// event are at most limit.
 type namespaceEvents struct {
 	scan     *eventScanner
 	allow    namespaceFilter
@@ -477,26 +476,29 @@ func (e *namespaceEvents) drop() {
 	e.release()
 }
 
-// keep is the keep function of the scanner for the current event.
+// keep is the keep function of the scanner for the current event. An event
+// above maxUndecidedEvent holds an event slot, also before the filter knows
+// that it passes. Otherwise a namespace of a project with large labels ends
+// the watches of the project members, because the filter reads the project
+// annotation after the labels. An undecided event above limit is lost.
 func (e *namespaceEvents) keep(part []byte) error {
 	c := &e.cur
 	if c.dropped || c.lost {
 		return nil
 	}
-	if c.size+len(part) > maxUndecidedEvent && !c.slotted {
-		if !e.likelyPasses() {
-			c.lost, c.blocks, c.size = true, nil, 0
-			return nil
+	if c.size+len(part) > maxUndecidedEvent && !c.slotted && e.takeSlot != nil {
+		if !e.takeSlot() {
+			return errStreamEnded
 		}
-		if e.takeSlot != nil {
-			if !e.takeSlot() {
-				return errStreamEnded
-			}
-			c.slotted = true
-		}
+		c.slotted = true
 	}
 	if c.size+len(part) > e.limit {
-		return errEventTooLarge
+		if e.likelyPasses() {
+			return errEventTooLarge
+		}
+		c.lost = true
+		e.release()
+		return nil
 	}
 	c.blocks = appendBlocks(c.blocks, part)
 	c.size += len(part)
@@ -708,9 +710,9 @@ func (e *namespaceEvents) dropsNow() bool {
 	return !c.object.allowed
 }
 
-// likelyPasses reports whether the current event can pass from what the
-// filter read so far: the event has a name that passes allow. The filter
-// then keeps the bytes of the event beyond maxUndecidedEvent.
+// likelyPasses reports whether the current event passes from what the
+// filter read so far: the event has a name that passes allow. Such an event
+// above limit ends the stream at once.
 func (e *namespaceEvents) likelyPasses() bool {
 	c := &e.cur
 	if !c.typKnown {

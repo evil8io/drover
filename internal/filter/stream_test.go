@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -491,6 +492,51 @@ func TestWatchDropsATableRowWithoutAnObject(t *testing.T) {
 	}
 	if string(body) != allowed {
 		t.Errorf("body = %q, want only the event of a %q", body, allowed)
+	}
+}
+
+// serverOrderEvent returns the event of a namespace of project in the form of
+// the API server: the labels before the annotations, and the keys of each map
+// sorted. The namespace has count labels of 48 bytes before its project label.
+func serverOrderEvent(typ, name, project string, count int) string {
+	labels := make([]string, 0, count+1)
+	for i := range count {
+		labels = append(labels, fmt.Sprintf(`"a%05d":%q`, i, strings.Repeat("v", 40)))
+	}
+	labels = append(labels, fmt.Sprintf(`%q:%q`, projectLabel, project))
+	return fmt.Sprintf(`{"type":%q,"object":{"kind":"Namespace","apiVersion":"v1","metadata":{"name":%q,"uid":"u","resourceVersion":"9",`+
+		`"labels":{%s},"annotations":{"cattle.io/status":"{}",%q:"c-1:%s"}},"spec":{"finalizers":["kubernetes"]},"status":{"phase":"Active"}}}`,
+		typ, name, strings.Join(labels, ","), projectLabel, project) + "\n"
+}
+
+// TestWatchPassesTheEventOfANewNamespaceWithLargeLabelsToAProjectMember checks
+// that a member of p-1 gets the ADDED event of a new namespace of p-1 with
+// labels above maxUndecidedEvent. The cached allowed set of the member does
+// not have the new name yet, so the filter decides at the project annotation.
+// A project member controls the labels of its namespaces.
+func TestWatchPassesTheEventOfANewNamespaceWithLargeLabelsToAProjectMember(t *testing.T) {
+	t.Parallel()
+	event := serverOrderEvent("ADDED", "new", "p-1", 800)
+	if len(event) <= maxUndecidedEvent {
+		t.Fatalf("the event has %d bytes, want more than %d", len(event), maxUndecidedEvent)
+	}
+	h := newHarness(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "a", project: "p-1"}),
+		projectsHandler("p-1"),
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", jsonContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, event)
+		},
+	))
+	h.upstream.setProjectNamespaces(steveNamespace{name: "a", project: "p-1"})
+
+	resp, body := h.do(t, h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if string(body) != event {
+		t.Errorf("body = %.160q, want the ADDED event of new", body)
 	}
 }
 
