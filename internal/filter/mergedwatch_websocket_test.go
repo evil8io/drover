@@ -382,6 +382,70 @@ func TestWatchRegistryEndHoldsTheLockOfTheStream(t *testing.T) {
 	}
 }
 
+// TestPassthroughWebsocketClosesTheConnectionAfterTheUpstreamEnds checks that
+// the service closes the connection of a websocket client after the end of a
+// stream that it passes through unchanged, when the upstream ends the stream.
+// A stream whose upstream stays open, for example an exec, keeps its
+// connection.
+func TestPassthroughWebsocketClosesTheConnectionAfterTheUpstreamEnds(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name         string
+		upstreamEnds bool
+	}{
+		{"upstream ends", true},
+		{"upstream stays open", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			defer close(release)
+
+			h := newHarnessOpt(t, func(w http.ResponseWriter, r *http.Request) {
+				conn, buffered, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Errorf("hijack: %v", err)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_, _ = buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+				_, _ = buffered.Write(wsFrame(true, opcodeText, []byte("hello")))
+				if test.upstreamEnds {
+					_, _ = buffered.Write(wsFrame(true, opcodeClose, []byte{0x03, 0xe8}))
+				}
+				_ = buffered.Flush()
+				if !test.upstreamEnds {
+					<-release
+				}
+			}, withFanout, func(cfg *Config) { cfg.closeWait = 50 * time.Millisecond })
+			serverURL, closed := closingServer(t, h)
+
+			resp, reader, _ := dialMergedWatchAt(t, h, serverURL, "/k8s/clusters/c-1/apis/apps/v1/namespaces/a/deployments?watch=true", binarySubprotocol)
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("status = %d, want 101", resp.StatusCode)
+			}
+			if frame := nextFrame(t, reader); string(frame.payload) != "hello" {
+				t.Fatalf("frame = %+v, want the frame of the upstream", frame)
+			}
+			if !test.upstreamEnds {
+				select {
+				case <-closed:
+					t.Error("the service closed the connection of a stream whose upstream is open")
+				case <-time.After(300 * time.Millisecond):
+				}
+				return
+			}
+			if frame := nextFrame(t, reader); frame.opcode != opcodeClose {
+				t.Fatalf("frame = %+v, want the close frame", frame)
+			}
+			if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+				t.Fatalf("read after the close frame = %v, want io.EOF", err)
+			}
+			wantConnectionClosed(t, closed)
+		})
+	}
+}
+
 // largestRead is the frames of a client, and the largest buffer that a read
 // of them gets.
 type largestRead struct {
