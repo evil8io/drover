@@ -208,6 +208,8 @@ Run `drover api-filter [flags]` to start the service.
 
 The service counts each watch against `--max-watches` and `--max-watches-per-caller` from before its upstream request until its stream ends. A burst of parallel watches then cannot go above a limit. With the per-caller limit, one caller cannot take every stream of the service. A merged watch has one upstream connection per allowed namespace. One caller then has at most `--max-watches-per-caller` times `--fanout-max-watch-namespaces` upstream watch connections. With the defaults, this maximum is 5,000 connections.
 
+After the end of a stream over a websocket connection, the service closes the connection of the client after 5 s, when the client does not close it first. A merged watch and a namespace watch do this alike. At the end of a stream, the reverse proxy half-closes the connection, and it then waits until the client closes it. The watch limits do not count the connection after the end of its stream. Without the close, a client can keep connections and their goroutines outside the watch limits.
+
 For `--max-watches-per-caller` and `--fanout-max-inflight-per-caller`, a caller is one Rancher user, the user in the SelfSubjectReview of the caller. A user with more than one token is one caller. A ServiceAccount is one caller per cluster. When the service cannot read the user, a caller is one credential.
 
 The upstream is the Rancher Service inside the cluster, for example `http://rancher.cattle-system.svc`. The public hostname is not a valid upstream, because the Gateway or the Ingress routes the filtered paths on that hostname back to the service.

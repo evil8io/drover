@@ -15,6 +15,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -123,6 +124,7 @@ func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(nam
 		registry.remove(writer)
 		metrics.watchClosed(ctx)
 		relay.upgraded.finish()
+		clientConnOf(ctx).closeAfterEnd()
 	}
 
 	if extensions != "" {
@@ -471,4 +473,86 @@ func unmask(payload []byte, header frameHeader) []byte {
 		out[i] = payload[i] ^ header.mask[i%4]
 	}
 	return out
+}
+
+// clientConnKey is the context key of the clientConn of a request.
+type clientConnKey struct{}
+
+// clientConn is the response writer of a websocket upgrade request. It
+// contains the connection that the reverse proxy takes over for the protocol
+// switch, so the service can close that connection after the end of the
+// stream. At that end, the reverse proxy half-closes the connection, and it
+// then waits until the client closes it. The registry frees the watch slot at
+// the end, so a client that keeps the connection open would hold a
+// connection and its goroutines outside the watch limits.
+type clientConn struct {
+	http.ResponseWriter
+	wait time.Duration
+
+	mu    sync.Mutex
+	conn  net.Conn
+	ended bool
+}
+
+// withClientConn returns the request and the response writer that the
+// reverse proxy gets for r. A websocket upgrade request gets a clientConn in
+// both.
+func withClientConn(w http.ResponseWriter, r *http.Request, wait time.Duration) (http.ResponseWriter, *http.Request) {
+	if !isWebsocketUpgrade(r.Header) {
+		return w, r
+	}
+	client := &clientConn{ResponseWriter: w, wait: wait}
+	return client, r.WithContext(context.WithValue(r.Context(), clientConnKey{}, client))
+}
+
+// clientConnOf returns the clientConn of the request of ctx, or nil.
+func clientConnOf(ctx context.Context) *clientConn {
+	client, _ := ctx.Value(clientConnKey{}).(*clientConn)
+	return client
+}
+
+// Hijack takes over the connection for the reverse proxy. When the stream
+// ended already, it closes the connection after the wait.
+func (c *clientConn) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(c.ResponseWriter).Hijack()
+	if err != nil {
+		return conn, rw, err
+	}
+	c.mu.Lock()
+	c.conn = conn
+	ended := c.ended
+	c.mu.Unlock()
+	if ended {
+		c.closeLater(conn)
+	}
+	return conn, rw, nil
+}
+
+// Unwrap gives http.ResponseController the response writer below.
+func (c *clientConn) Unwrap() http.ResponseWriter {
+	return c.ResponseWriter
+}
+
+// closeAfterEnd closes the connection of the client after the wait, once the
+// stream ended. The client gets that time to read the close frame and to
+// close the connection itself. A nil clientConn changes nothing.
+func (c *clientConn) closeAfterEnd() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.ended {
+		c.mu.Unlock()
+		return
+	}
+	c.ended = true
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		c.closeLater(conn)
+	}
+}
+
+func (c *clientConn) closeLater(conn net.Conn) {
+	time.AfterFunc(c.wait, func() { _ = conn.Close() })
 }

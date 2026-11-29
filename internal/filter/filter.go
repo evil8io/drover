@@ -103,6 +103,9 @@ type Config struct {
 	staleAfter time.Duration
 	// writeTimeout replaces mergedWriteTimeout, for a test.
 	writeTimeout time.Duration
+	// closeWait replaces closeFrameWait as the time after the end of a
+	// websocket stream before the service closes the connection, for a test.
+	closeWait time.Duration
 }
 
 // Service proxies a Rancher server. It implements http.Handler.
@@ -128,6 +131,7 @@ type Service struct {
 	// after which a merged watch ends.
 	staleAfter         time.Duration
 	mergedWriteTimeout time.Duration
+	closeWait          time.Duration
 
 	draining atomic.Bool
 	watches  *watchRegistry
@@ -226,6 +230,10 @@ func New(cfg Config) (*Service, error) {
 	if writeTimeout <= 0 {
 		writeTimeout = mergedWriteTimeout
 	}
+	closeWait := cfg.closeWait
+	if closeWait <= 0 {
+		closeWait = closeFrameWait
+	}
 	meterProvider := cfg.MeterProvider
 	if meterProvider == nil {
 		meterProvider = otel.GetMeterProvider()
@@ -263,6 +271,7 @@ func New(cfg Config) (*Service, error) {
 		fanoutMaxWatchNamespaces: fanoutMaxWatchNamespaces,
 		staleAfter:               staleAfter,
 		mergedWriteTimeout:       writeTimeout,
+		closeWait:                closeWait,
 	}
 	svc.proxy = &httputil.ReverseProxy{
 		Rewrite:       svc.rewrite,
@@ -317,6 +326,7 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 		_ = controller.SetReadDeadline(time.Now().Add(bodyReadTimeout))
 		defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
 	}
+	w, r = withClientConn(w, r, s.closeWait)
 	s.proxy.ServeHTTP(w, r)
 }
 

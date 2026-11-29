@@ -617,6 +617,9 @@ func (m *watchMerge) finishOnEnd(ctx context.Context) {
 	m.svc.watches.remove(m.writer)
 	m.svc.metrics.watchClosed(context.WithoutCancel(ctx))
 	_ = m.writer.Close()
+	if m.upgraded {
+		clientConnOf(ctx).closeAfterEnd()
+	}
 
 	m.mu.Lock()
 	m.finished = true

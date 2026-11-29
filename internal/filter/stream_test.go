@@ -581,6 +581,73 @@ func TestListWatchWebsocketUpgrade(t *testing.T) {
 	}
 }
 
+// TestUpgradedWatchClosesTheConnectionAfterTheEnd checks that the service
+// closes the connection of a websocket client after the end of an upgraded
+// namespace watch, also when the client does not close it. The upstream ends
+// the stream with a close frame, and it keeps its connection open.
+func TestUpgradedWatchClosesTheConnectionAfterTheEnd(t *testing.T) {
+	t.Parallel()
+	read := make(chan struct{})
+	defer close(read)
+
+	allowed := eventLine("a")
+	h := newHarnessOpt(t, listUpstream(steveHandler("a"), func(w http.ResponseWriter, r *http.Request) {
+		conn, buffered, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		_, _ = buffered.Write(wsStream("", allowed))
+		_, _ = buffered.Write(wsFrame(true, opcodeClose, nil))
+		if err := buffered.Flush(); err != nil {
+			t.Errorf("write the upgrade response: %v", err)
+			return
+		}
+		<-read
+	}), func(cfg *Config) { cfg.closeWait = 50 * time.Millisecond })
+	serverURL, closed := closingServer(t, h)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(serverURL, "http://"))
+	if err != nil {
+		t.Fatalf("dial the service: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		t.Fatalf("set the deadline: %v", err)
+	}
+	req := h.request(t, http.MethodGet, listPath+"?watch=true", nil, http.Header{
+		"Authorization":         []string{callerToken},
+		"Connection":            []string{"Upgrade"},
+		"Upgrade":               []string{"websocket"},
+		"Sec-WebSocket-Key":     []string{handshakeKey},
+		"Sec-WebSocket-Version": []string{"13"},
+	})
+	if err := req.Write(conn); err != nil {
+		t.Fatalf("write the request: %v", err)
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, req)
+	if err != nil {
+		t.Fatalf("read the response: %v", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+
+	if frame := nextFrame(t, reader); string(frame.payload) != string(allowed) {
+		t.Fatalf("frame = %q, want the event %q", frame.payload, allowed)
+	}
+	if frame := nextFrame(t, reader); frame.opcode != opcodeClose {
+		t.Fatalf("frame = %+v, want the close frame", frame)
+	}
+	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("read after the close frame = %v, want io.EOF", err)
+	}
+	wantConnectionClosed(t, closed)
+}
+
 // bookmarkEvent is the first event of openWatch. A BOOKMARK passes the event
 // filter, so it tells the test that the stream is open.
 const bookmarkEvent = `{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"1"}}}` + "\n"

@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -26,7 +28,13 @@ const (
 // the frames of the client on it.
 func dialMergedWatch(t *testing.T, h *harness, target, offer string) (*http.Response, *bufio.Reader, net.Conn) {
 	t.Helper()
-	conn, err := net.Dial("tcp", strings.TrimPrefix(h.proxy.URL, "http://"))
+	return dialMergedWatchAt(t, h, h.proxy.URL, target, offer)
+}
+
+// dialMergedWatchAt is dialMergedWatch through the server at serverURL.
+func dialMergedWatchAt(t *testing.T, h *harness, serverURL, target, offer string) (*http.Response, *bufio.Reader, net.Conn) {
+	t.Helper()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(serverURL, "http://"))
 	if err != nil {
 		t.Fatalf("dial the proxy: %v", err)
 	}
@@ -240,6 +248,94 @@ func TestMergedWatchUpgradeAnswersPingWithPong(t *testing.T) {
 	if frame.opcode != opcodePong || string(frame.payload) != "keepalive" {
 		t.Errorf("frame = %+v, want the pong frame with the payload of the ping", frame)
 	}
+}
+
+// closingListener accepts the connections of a server, and it reports on
+// closed each time that the server closes one of them.
+type closingListener struct {
+	net.Listener
+	closed chan struct{}
+}
+
+func (l *closingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &closingConn{TCPConn: conn.(*net.TCPConn), closed: l.closed}, nil
+}
+
+// closingConn embeds *net.TCPConn, so the reverse proxy finds CloseWrite on
+// it, as it does on the connection of a real server.
+type closingConn struct {
+	*net.TCPConn
+	closed chan struct{}
+}
+
+func (c *closingConn) Close() error {
+	select {
+	case c.closed <- struct{}{}:
+	default:
+	}
+	return c.TCPConn.Close()
+}
+
+// closingServer serves h.svc, and returns its URL and the channel that gets a
+// value when the server closes a connection.
+func closingServer(t *testing.T, h *harness) (string, <-chan struct{}) {
+	t.Helper()
+	closed := make(chan struct{}, 16)
+	server := httptest.NewUnstartedServer(h.svc)
+	server.Listener = &closingListener{Listener: server.Listener, closed: closed}
+	server.Start()
+	t.Cleanup(server.Close)
+	return server.URL, closed
+}
+
+// wantConnectionClosed checks that the server closes the connection of the
+// client, while the client keeps it open.
+func wantConnectionClosed(t *testing.T, closed <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the service kept the connection of the client open after the end of the stream")
+	}
+}
+
+// TestMergedWatchUpgradeClosesTheConnectionAfterTheEnd checks that the
+// service closes the connection of a websocket client after the end of the
+// merged stream, also when the client does not close it. The reverse proxy
+// otherwise keeps the connection and its goroutines, and the watch slot of
+// the stream is free already.
+func TestMergedWatchUpgradeClosesTheConnectionAfterTheEnd(t *testing.T) {
+	t.Parallel()
+	end := make(chan struct{})
+	endOnce := sync.OnceFunc(func() { close(end) })
+	defer endOnce()
+
+	h := newHarnessOpt(t, collectionUpstream(
+		steveHandler("a"),
+		namespaceWatches(end, map[string][]string{"a": {podEvent("a")}}),
+	), withFanout, func(cfg *Config) { cfg.closeWait = 50 * time.Millisecond })
+	serverURL, closed := closingServer(t, h)
+
+	resp, reader, _ := dialMergedWatchAt(t, h, serverURL, podsPath+"?watch=true", binarySubprotocol)
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	if got := frameEvent(t, nextFrame(t, reader)); got != podEvent("a") {
+		t.Fatalf("event = %q, want %q", got, podEvent("a"))
+	}
+
+	endOnce()
+	if frame := nextFrame(t, reader); frame.opcode != opcodeClose {
+		t.Fatalf("frame = %+v, want the close frame", frame)
+	}
+	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("read after the close frame = %v, want io.EOF", err)
+	}
+	wantConnectionClosed(t, closed)
 }
 
 // largestRead is the frames of a client, and the largest buffer that a read
