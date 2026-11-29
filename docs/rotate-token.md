@@ -17,7 +17,8 @@ With `--password-secret`, the command first writes the hash of the password in `
 
 - **A restart is not necessary.** The other components read the token file each time that they use the token. A pod sees a changed Secret after a delay, so the command keeps the previous token valid. Set the number of tokens that the command keeps with `--keep`, 2 by default.
 - **No second rotation.** When a token is inside `--renew-before` and is younger than 5 minutes, the command does not rotate it. The run fails. In a retry, the command thus cannot delete the token that a pod still reads.
-- **Only its own tokens.** The command deletes only the tokens that it created. It finds them by their description, the value of `--description`. The other tokens of the service user stay.
+- **Only its own tokens.** The command deletes only tokens that have the description of `--description`. It also deletes the login tokens of earlier runs. The other tokens of the service user stay. Do not give a token that you create by hand the same description.
+- **Two runs at the same moment.** The command writes the Secret only when no other run changed it after the read. A run that loses this race deletes its new token, and the other run keeps the Secret.
 - **HTTPS only.** The login request contains the password. `--rancher-url` must thus be an `https` URL. The command does not follow a redirect.
 - **The TTL limit of Rancher.** Rancher shortens a TTL above its own maximum and does not return an error. The command then logs a warning. When the shortened TTL is less than `--renew-before` plus 1 hour, the run fails after the rotation.
 

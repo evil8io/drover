@@ -1,9 +1,11 @@
 package rotate
 
 import (
+	"net/http"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -536,5 +538,47 @@ func TestRunReadsTheServiceAccountTokenPerRequest(t *testing.T) {
 	}
 	if got, want := calls[1].auth, "Bearer "+second; got != want {
 		t.Errorf("the patch runs as %q, and the test expects %q", got, want)
+	}
+}
+
+func TestRunConcurrentRunsLeaveAStoredToken(t *testing.T) {
+	t.Parallel()
+	rancher := newFakeRancher(t)
+	rancher.addToken("token-old", testDescription, 72*time.Hour, 48*time.Hour, true)
+	kube := newFakeKube(t, map[string]string{testKey: "token-old:token-oldkey"})
+
+	// Both runs read the Secret before either run patches it, and both runs
+	// have patched it before either run deletes a token.
+	var reads, patches sync.WaitGroup
+	reads.Add(2)
+	patches.Add(2)
+	kube.gate = func(method string) {
+		var wg *sync.WaitGroup
+		switch method {
+		case http.MethodGet:
+			wg = &reads
+		case http.MethodPatch:
+			wg = &patches
+		default:
+			return
+		}
+		wg.Done()
+		wg.Wait()
+	}
+
+	errs := make(chan error, 2)
+	for range 2 {
+		h := newHarness(t, kube, rancher)
+		go func() { errs <- h.run() }()
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	}
+
+	stored := tokenName(kube.value(testKey))
+	if !slices.Contains(rancher.names(), stored) {
+		t.Errorf("the Secret has the token %q, and Rancher has only %v", stored, rancher.names())
 	}
 }

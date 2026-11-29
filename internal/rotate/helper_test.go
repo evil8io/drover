@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -368,6 +369,7 @@ type fakeSecret struct {
 	data        map[string]string
 	annotations map[string]string
 	missing     bool
+	version     int
 }
 
 func (s *fakeSecret) path() string {
@@ -385,6 +387,9 @@ type fakeKube struct {
 	password  *fakeSecret
 	tokenFile string
 	afterGet  func()
+	// gate runs after the lock is released, with the method of the request that
+	// the server handled. The client gets the answer after the gate returns.
+	gate func(method string)
 }
 
 func newFakeKube(t *testing.T, data map[string]string) *fakeKube {
@@ -449,6 +454,13 @@ func (k *fakeKube) passwordAnnotation(key string) string {
 }
 
 func (k *fakeKube) serve(w http.ResponseWriter, r *http.Request) {
+	k.handle(w, r)
+	if k.gate != nil {
+		k.gate(r.Method)
+	}
+}
+
+func (k *fakeKube) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -478,7 +490,8 @@ func (k *fakeKube) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		var patch struct {
 			Metadata struct {
-				Annotations map[string]string `json:"annotations"`
+				Annotations     map[string]string `json:"annotations"`
+				ResourceVersion string            `json:"resourceVersion"`
 			} `json:"metadata"`
 			StringData map[string]string `json:"stringData"`
 			Data       map[string]string `json:"data"`
@@ -487,6 +500,11 @@ func (k *fakeKube) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
+		if want := patch.Metadata.ResourceVersion; want != "" && want != strconv.Itoa(secret.version) {
+			http.Error(w, "conflict", http.StatusConflict)
+			return
+		}
+		secret.version++
 		maps.Copy(secret.annotations, patch.Metadata.Annotations)
 		maps.Copy(secret.data, patch.StringData)
 		for key, value := range patch.Data {
@@ -512,9 +530,10 @@ func (k *fakeKube) writeSecret(w http.ResponseWriter, secret *fakeSecret) {
 		"kind":       "Secret",
 		"apiVersion": "v1",
 		"metadata": map[string]any{
-			"name":        secret.name,
-			"namespace":   secret.namespace,
-			"annotations": secret.annotations,
+			"name":            secret.name,
+			"namespace":       secret.namespace,
+			"annotations":     secret.annotations,
+			"resourceVersion": strconv.Itoa(secret.version),
 		},
 		"data": encoded,
 	})

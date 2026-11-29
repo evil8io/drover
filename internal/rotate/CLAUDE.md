@@ -20,5 +20,6 @@ Follow these rules:
   - A Rancher password changes only through this hash write or through the admin `setpassword` action. An external secret store cannot set a Rancher password.
   - Rancher does not do the length check of the `setpassword` action when `rotate-token` writes the hash. So `rotate-token` does the check. Rancher counts the length with `utf8.RuneCountInString` (verified against Rancher 2.14.5).
 - Do not end the run on a failed password step. A permanent failure of the hash write would otherwise leave every component without a Rancher token after the TTL.
+- Send the Secret patch with the `resourceVersion` of the read. A JSON merge patch with `metadata.resourceVersion` is a precondition that the API server enforces with 409. Without it, two runs at the same moment each delete the new token of the other, and the Secret keeps a token that Rancher no longer has. After a 409, delete only the token that this run created, and never prune, because the Secret holds the token of the other run.
 - Never follow a redirect. A client that follows a 307 or a 308 answer sends the login body, with the password, again to the target of the redirect.
 - Reject `--rancher-ca-file` together with `--rancher-insecure-skip-verify`. Go ignores the CA pool when the verification is off, so the CA file does not have an effect.

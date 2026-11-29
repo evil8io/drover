@@ -308,6 +308,18 @@ func (r *rotator) prune(ctx context.Context, created createdToken, secretName st
 	return errors.Join(errs...)
 }
 
+// discard deletes the token that this run created and did not store. The session
+// token is the caller, because Rancher refuses a delete of the current token
+// of the caller.
+func (r *rotator) discard(ctx context.Context, created createdToken, s session) error {
+	if err := r.deleteToken(ctx, s.token, created.name); err != nil {
+		return err
+	}
+	r.logger.InfoContext(ctx, "deleted the new token that the run did not store", "step", stepTokenPrune,
+		"outcome", outcomeOK, "new_token", created.name)
+	return nil
+}
+
 // selectTokens returns the tokens with the description of this command, newest
 // first, and the login tokens of earlier runs. A token with another description
 // is never in the result.
