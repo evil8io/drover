@@ -192,7 +192,7 @@ func parseConfig(args []string, output io.Writer, getenv func(string) string) (c
 	flags.IntVar(&cfg.fanoutMaxInflight, "fanout-max-inflight", 64, "namespaced requests of all fan-outs and merged watch opens that run at a time")
 	flags.IntVar(&cfg.callerMaxInflight, "fanout-max-inflight-per-caller", 16, "part of fanout-max-inflight that the requests of one caller hold at a time")
 	flags.IntVar(&cfg.fanoutWatchMaxNS, "fanout-max-watch-namespaces", 50, "count of allowed namespaces above which a cluster-wide watch answers 403")
-	flags.IntVar(&cfg.watchConns, "fanout-max-watch-connections", 1024, "count of upstream watch connections of all cluster-wide watches above which a new cluster-wide watch answers 503")
+	flags.IntVar(&cfg.watchConns, "fanout-max-watch-connections", 1024, "count of upstream watch connections of all cluster-wide watches above which a new cluster-wide watch answers 429")
 	flags.IntVar(&cfg.callerWatchConns, "fanout-max-watch-connections-per-caller", 256, "part of fanout-max-watch-connections that the cluster-wide watches of one caller hold")
 	flags.IntVar(&cfg.maxWatches, "max-watches", 1000, "count of open watch streams above which a new watch answers 503")
 	flags.IntVar(&cfg.callerMaxWatches, "max-watches-per-caller", 100, "count of open watch streams of one caller above which a new watch of that caller answers 503")

@@ -88,7 +88,7 @@ type Config struct {
 	// credential that Rancher reads. Zero selects 100.
 	MaxWatchesPerCaller int
 	// FanoutMaxWatchConnections is the count of upstream watch connections of
-	// all merged watches above which a new merged watch answers 503. Zero
+	// all merged watches above which a new merged watch answers 429. Zero
 	// selects 1024.
 	FanoutMaxWatchConnections int
 	// FanoutMaxWatchConnectionsPerCaller is the part of

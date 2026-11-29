@@ -45,8 +45,8 @@ const (
 	// connection limit. A merged watch returns its connections when it ends.
 	watchConnsRetryAfter = 10 * time.Second
 
-	// limitConnections and limitCallerConnections name the limit of the
-	// upstream watch connections that refuses a merged watch.
+	// limitConnections and limitCallerConnections are the two limits of the
+	// upstream watch connections that refuse a merged watch.
 	limitConnections       = "connections"
 	limitCallerConnections = "caller_connections"
 
@@ -64,17 +64,17 @@ const (
 	// initial events of a watch-list.
 	initialEventsEndAnnotation = "k8s.io/initial-events-end"
 
-	// mergedWriteTimeout bounds one write of a merged stream to its client.
+	// mergedWriteTimeout is the time limit of one write of a merged stream to
+	// its client.
 	// A merge holds an event slot until its client takes the event. Without
 	// this bound, a client that does not read keeps its event slots until
 	// the upstream watches end.
 	mergedWriteTimeout = 30 * time.Second
 
-	// contendedMergedWriteTimeout bounds an event write while a merge waits
-	// for an event slot of the service. Without it, a few callers whose
-	// clients do not read hold every event slot of the service, and the
-	// events of every other caller wait for mergedWriteTimeout, again and
-	// again.
+	// contendedMergedWriteTimeout is the time limit of an event write while a
+	// merge waits for an event slot of the service. Without it, a few callers whose
+	// clients do not read hold every event slot of the service. Each event of every other caller
+	// then waits for mergedWriteTimeout.
 	contendedMergedWriteTimeout = 3 * time.Second
 
 	// maxMergedEventSize is the largest event of an upstream watch that a
@@ -107,8 +107,8 @@ const (
 
 var (
 	// errStalledClient ends the stream of a merged watch whose client did
-	// not take a write within mergedWriteTimeout. The error, not a clean end,
-	// makes the reverse proxy drop the connection.
+	// not take a write within mergedWriteTimeout. The reverse proxy drops the connection on an error, but not on a clean
+	// end.
 	errStalledClient = errors.New("the client of the merged watch did not read an event in time")
 
 	errEventTooLarge = errors.New("the upstream event is above the size limit")
