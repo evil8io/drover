@@ -48,10 +48,12 @@ type rulesReview struct {
 // serviceAccountSubject reports whether auth is a bearer JWT of a Kubernetes
 // ServiceAccount: a token of three segments whose payload has a sub with the
 // ServiceAccount prefix, a namespace, and a name. It returns the subject. The
-// filter does not verify the token. The service learns from the rules review that the token authenticates,
-// but not that the subject is the user of the token. The
-// filter uses the subject to pick the leg of the allowed-set fetch, and after
-// the review as the user of the slot limits and of the log lines.
+// filter does not verify the token. The service learns from the rules review
+// that the token authenticates, but not that the subject is the user of the
+// token. The filter uses the subject to pick the leg of the allowed-set
+// fetch. From the first fetch of the token on, the subject is also the key of
+// the fetch limits. After the review, the filter also uses it as the user of
+// the slot limits and of the log lines.
 func serviceAccountSubject(auth string) (string, bool) {
 	if len(auth) < len(bearerScheme) || !strings.EqualFold(auth[:len(bearerScheme)], bearerScheme) {
 		return "", false
@@ -90,7 +92,9 @@ func serviceAccountSubject(auth string) (string, bool) {
 // resourceNames of the rules that grant get on namespaces. A rule without
 // names grants get on every namespace and separates no tenant, and no rule
 // grants nothing. Both give a denied set, which the cache keeps for one TTL.
-// A non-nil response is the 401 or 403 answer of the API server.
+// The denied set has the subject as its user too. The tokens of one
+// ServiceAccount thus share one fetch limit, also when the rules deny them. A
+// non-nil response is the 401 or 403 answer of the API server.
 func (s *Service) fetchRules(ctx context.Context, cluster, auth, subject string) (allowedSet, *http.Response, error) {
 	body, err := json.Marshal(map[string]any{
 		"apiVersion": "authorization.k8s.io/v1",
@@ -142,7 +146,7 @@ func (s *Service) fetchRules(ctx context.Context, cluster, auth, subject string)
 	names, bounded := namespaceNames(review.Status.ResourceRules)
 	if !bounded || len(names) == 0 {
 		s.logger.DebugContext(ctx, "the rules of the caller name no namespace", "cluster", cluster, "bounded", bounded)
-		return allowedSet{denied: true}, nil, nil
+		return allowedSet{denied: true, user: subject}, nil, nil
 	}
 	if len(names) > maxAllowedNames {
 		return allowedSet{}, nil, fmt.Errorf("allowed set has more than %d names", maxAllowedNames)

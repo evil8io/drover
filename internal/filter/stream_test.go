@@ -7,11 +7,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -221,6 +223,229 @@ func TestWatchDropsDisallowedNamespace(t *testing.T) {
 	}
 }
 
+// TestWatchKeepsTheLastAllowedSetWhenTheFetchIsThrottled checks that the
+// event filter decides on the last allowed set of the stream when the cache
+// entry expired and the shared fetch limit has no token, for at most two
+// cache TTLs after the fetch of that set. A 429 of the limit of the caller
+// drops the event. A rate of 0.001 per second gives a burst of 1, which the
+// first fetch takes.
+func TestWatchKeepsTheLastAllowedSetWhenTheFetchIsThrottled(t *testing.T) {
+	t.Parallel()
+	shared := func(cfg *Config) { cfg.FetchRate = 0.001 }
+	caller := func(cfg *Config) { cfg.FetchRatePerCaller = 0.001 }
+	allowed := namespaceLine(watchAdded, "a", "")
+	for _, test := range []struct {
+		name    string
+		limit   func(*Config)
+		advance time.Duration
+		want    string
+	}{
+		{"the shared limit one cache TTL later", shared, defaultCacheTTL, allowed},
+		{"the shared limit three cache TTLs later", shared, 3 * defaultCacheTTL, ""},
+		{"the limit of the caller", caller, defaultCacheTTL, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			send := make(chan struct{})
+			h := newHarnessOpt(t, listUpstream(steveHandler("a"), func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", jsonContentType)
+				w.WriteHeader(http.StatusOK)
+				writeWatchLines(w, nil)
+				<-send
+				_, _ = io.WriteString(w, allowed+namespaceLine(watchAdded, "z", ""))
+			}), test.limit)
+
+			resp, err := h.proxy.Client().Do(h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+			if err != nil {
+				t.Fatalf("do request: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			h.clock.advance(test.advance)
+			close(send)
+
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read the stream: %v", err)
+			}
+			if string(body) != test.want {
+				t.Errorf("body = %q, want %q", body, test.want)
+			}
+		})
+	}
+}
+
+// TestWatchDropsTheEventsOfALostNamespaceWhileTheLimitOfTheCallerIsEmpty
+// checks that a caller that keeps its own fetch limit empty does not get the
+// events of a namespace that it lost. A rate of 0.001 per second gives a
+// burst of 1, which the first fetch takes.
+func TestWatchDropsTheEventsOfALostNamespaceWhileTheLimitOfTheCallerIsEmpty(t *testing.T) {
+	t.Parallel()
+	send := make(chan struct{})
+	set := newNamespaceSet(steveNamespace{name: "a"}, steveNamespace{name: "x"})
+	h := newHarnessOpt(t, listUpstream(set.handler(), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", jsonContentType)
+		w.WriteHeader(http.StatusOK)
+		writeWatchLines(w, nil)
+		<-send
+		_, _ = io.WriteString(w, namespaceLine(watchModified, "x", ""))
+	}), func(cfg *Config) { cfg.FetchRatePerCaller = 0.001 })
+
+	resp, err := h.proxy.Client().Do(h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	set.set(steveNamespace{name: "a"})
+	h.clock.advance(10 * defaultCacheTTL)
+	close(send)
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read the stream: %v", err)
+	}
+	if len(body) != 0 {
+		t.Errorf("body = %q, want no event of the lost namespace x", body)
+	}
+}
+
+// TestWatchEndsWhenTheLimitOfTheCallerStaysEmpty checks that the tracker ends
+// the stream after the ERROR event with the Status 410 Expired, when its
+// re-read gets a 429 of the limit of the caller and the last set of the
+// stream is older than two cache TTLs.
+func TestWatchEndsWhenTheLimitOfTheCallerStaysEmpty(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+	h := newHarnessOpt(t, listUpstream(steveHandler("a"), openWatch(release)), shortTTL,
+		func(cfg *Config) { cfg.FetchRatePerCaller = 0.001 })
+
+	reader := startWatch(t, h)
+	h.clock.advance(time.Second)
+
+	wantExpiredEvent(t, nextEvent(t, reader), "the allowed namespaces of the caller changed")
+	wantCleanEnd(t, reader, "the stream stayed open while the limit of the caller had no token")
+	wantLog(t, h, "ended a namespace watch, because the allowed-set fetch answered 429", "cluster=c-1", "limit=caller")
+}
+
+// TestWatchEndsWhenTheFetchSlotsStayFull checks that the tracker ends the
+// stream after the ERROR event with the Status 410 Expired. The re-read gets
+// a 429 of the fetch slots while the last set of the stream is older than two
+// cache TTLs. The fetches of other callers can hold every fetch slot. The
+// event filter then drops each event. Without the end, the client does not
+// learn that its view is stale.
+func TestWatchEndsWhenTheFetchSlotsStayFull(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+	h := newHarnessOpt(t, listUpstream(steveHandler("a"), openWatch(release)), shortTTL)
+	h.svc.fetchSlotWait = 50 * time.Millisecond
+	reader := startWatch(t, h)
+
+	for i := range maxParallelFetches {
+		caller := fmt.Sprintf("other-%d", i/maxParallelFetchesPerCaller)
+		if !h.svc.fetchSlots.acquire(t.Context(), caller) {
+			t.Fatal("take a fetch slot for another caller")
+		}
+		defer h.svc.fetchSlots.release(caller)
+	}
+	h.clock.advance(3 * defaultCacheTTL)
+
+	wantExpiredEvent(t, nextEvent(t, reader), "the allowed namespaces of the caller changed")
+	wantCleanEnd(t, reader, "the stream stayed open while every fetch slot was taken")
+	wantLog(t, h, "ended a namespace watch, because the allowed-set fetch answered 429", "cluster=c-1", "limit=parallel")
+}
+
+// laterEventWatch answers a watch with a BOOKMARK event, and with the event
+// line once send closes. It keeps the stream open until the request ends.
+func laterEventWatch(send <-chan struct{}, line string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", jsonContentType)
+		w.WriteHeader(http.StatusOK)
+		writeWatchLines(w, []string{bookmarkEvent})
+		<-send
+		writeWatchLines(w, []string{line})
+		<-r.Context().Done()
+	}
+}
+
+// secondTTL is a cache TTL of one second. The tracker of a watch then
+// re-reads once per second, so a test can send an event between two re-reads.
+func secondTTL(cfg *Config) { cfg.CacheTTL = time.Second }
+
+// TestWatchDropsAnEventOfANamespaceThatTheTrackerDeleted checks that the event
+// filter does not pass an event of a namespace after the tracker sent its
+// DELETED event, when the fetch of the event filter is throttled. The event
+// filter then decides on the set of the re-read of the tracker. The set of
+// the start of the stream is still inside the age limit of two cache TTLs.
+// That set has the namespace. A shared rate of 0.001 per second gives a burst
+// of 1, which the start of the stream takes. Steve answers 500 after the
+// re-read, so no later fetch fills the cache.
+func TestWatchDropsAnEventOfANamespaceThatTheTrackerDeleted(t *testing.T) {
+	t.Parallel()
+	send := make(chan struct{})
+	var calls atomic.Int32
+	steve := func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			steveHandler("a", "x")(w, r)
+		case 2:
+			steveHandler("a")(w, r)
+		default:
+			errorStatus(w, r)
+		}
+	}
+	h := newHarnessOpt(t, listUpstream(steve, laterEventWatch(send, namespaceLine(watchModified, "x", ""))),
+		secondTTL, func(cfg *Config) { cfg.FetchRate = 0.001 })
+	reader := startWatch(t, h)
+
+	h.clock.advance(h.svc.cache.ttl)
+	if got := nextEvent(t, reader); got != deletedLine("x") {
+		t.Fatalf("event = %q, want the DELETED event of x", got)
+	}
+	h.clock.advance(h.svc.cache.ttl)
+	close(send)
+	wantNoEvent(t, reader)
+}
+
+// TestWatchDropsAnEventAfterTheTrackerGetsA403 checks that the tracker clears
+// the last set of the stream on a 403 of the re-read. A throttled fetch of the
+// event filter then does not pass an event of a namespace of the set from
+// before. The set of the start of the stream is still inside the age limit of
+// two cache TTLs. Steve answers 500 after the 403, so no later fetch fills
+// the cache.
+func TestWatchDropsAnEventAfterTheTrackerGetsA403(t *testing.T) {
+	t.Parallel()
+	send := make(chan struct{})
+	var calls atomic.Int32
+	steve := func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			steveHandler("a")(w, r)
+		case 2:
+			http.Error(w, "forbidden", http.StatusForbidden)
+		default:
+			errorStatus(w, r)
+		}
+	}
+	h := newHarnessOpt(t, listUpstream(steve, laterEventWatch(send, namespaceLine(watchModified, "a", ""))),
+		secondTTL, func(cfg *Config) { cfg.FetchRate = 0.001 })
+	reader := startWatch(t, h)
+
+	h.clock.advance(h.svc.cache.ttl)
+	if got := nextEvent(t, reader); got != deletedLine("a") {
+		t.Fatalf("event = %q, want the DELETED event of a", got)
+	}
+	h.clock.advance(h.svc.cache.ttl)
+	close(send)
+	wantNoEvent(t, reader)
+}
+
 func TestWatchAllowsProjectMember(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, listUpstreamWithProjects(
@@ -229,7 +454,7 @@ func TestWatchAllowsProjectMember(t *testing.T) {
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"type":"ADDED","object":{"metadata":{"name":"z","labels":{"field.cattle.io/projectId":"p-1"}}}}`+"\n")
+			_, _ = io.WriteString(w, namespaceLine(watchAdded, "z", "p-1"))
 		},
 	))
 
@@ -237,9 +462,190 @@ func TestWatchAllowsProjectMember(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	want := `{"type":"ADDED","object":{"metadata":{"name":"z","labels":{"field.cattle.io/projectId":"p-1"}}}}` + "\n"
+	want := namespaceLine(watchAdded, "z", "p-1")
 	if string(body) != want {
 		t.Errorf("body = %q, want %q", body, want)
+	}
+}
+
+// projectEvent returns an ADDED event of the namespace name with the project
+// label p-v and the project annotation annotation. An empty annotation omits
+// the annotation.
+func projectEvent(name, annotation string) string {
+	annotations := ""
+	if annotation != "" {
+		annotations = `,"annotations":{"` + projectLabel + `":"` + annotation + `"}`
+	}
+	return `{"type":"ADDED","object":{"metadata":{"name":"` + name + `","labels":{"` + projectLabel + `":"p-v"}` + annotations + `}}}` + "\n"
+}
+
+// TestWatchDropsAnEventWhoseProjectAnnotationDisagreesWithItsLabel checks that
+// the event filter passes the event of a namespace of a complete project of
+// the caller only when the project annotation of the namespace, with the id
+// of the cluster, has the project of its label. A member of another project
+// can set the label of its own namespace to the project of the caller.
+func TestWatchDropsAnEventWhoseProjectAnnotationDisagreesWithItsLabel(t *testing.T) {
+	t.Parallel()
+	allowed := projectEvent("v-2", "c-1:p-v")
+	h := newHarness(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "v-1", project: "p-v"}),
+		projectsHandler("p-v"),
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", jsonContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, projectEvent("other-project", "c-1:p-a")+projectEvent("other-cluster", "c-2:p-v")+
+				projectEvent("no-annotation", "")+allowed)
+		},
+	))
+	h.upstream.setProjectNamespaces(steveNamespace{name: "v-1", project: "p-v"})
+
+	resp, body := h.do(t, h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if string(body) != allowed {
+		t.Errorf("body = %q, want only the event of the namespace of p-v %q", body, allowed)
+	}
+}
+
+// tableEventWithoutObject is the ADDED event of a table watch with
+// includeObject=None. Its row has the cells of the namespace hidden and no
+// object.
+const tableEventWithoutObject = `{"type":"ADDED","object":{"kind":"Table","apiVersion":"meta.k8s.io/v1","metadata":{"resourceVersion":"1"},` +
+	`"columnDefinitions":[],"rows":[{"cells":["hidden","Active","1d"],"object":null}]}}` + "\n"
+
+// TestWatchDropsATableRowWithoutAnObject checks that a watch without a
+// selector drops a table row without an object. The caller has a namespace
+// outside its complete projects, so its watch has no selector. The row can
+// thus be of any namespace of the cluster.
+func TestWatchDropsATableRowWithoutAnObject(t *testing.T) {
+	t.Parallel()
+	allowed := string(eventLine("a"))
+	h := newHarness(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "a"}, steveNamespace{name: "b", project: "p-1"}),
+		projectsHandler("p-1"),
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", jsonContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, tableEventWithoutObject+allowed)
+		},
+	))
+	h.upstream.setProjectNamespaces(steveNamespace{name: "b", project: "p-1"})
+	header := callerHeader()
+	header.Set("Accept", "application/json;as=Table;v=v1;g=meta.k8s.io")
+
+	resp, body := h.do(t, h.request(t, http.MethodGet, listPath+"?watch=true&includeObject=None", nil, header))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if string(body) != allowed {
+		t.Errorf("body = %q, want only the event of a %q", body, allowed)
+	}
+}
+
+// serverOrderEvent returns the event of a namespace of project in the form of
+// the API server. The labels come before the annotations. The keys of each
+// map are sorted. The namespace has count labels of 48 bytes before its project label.
+func serverOrderEvent(typ, name, project string, count int) string {
+	labels := make([]string, 0, count+1)
+	for i := range count {
+		labels = append(labels, fmt.Sprintf(`"a%05d":%q`, i, strings.Repeat("v", 40)))
+	}
+	labels = append(labels, fmt.Sprintf(`%q:%q`, projectLabel, project))
+	return fmt.Sprintf(`{"type":%q,"object":{"kind":"Namespace","apiVersion":"v1","metadata":{"name":%q,"uid":"u","resourceVersion":"9",`+
+		`"labels":{%s},"annotations":{"cattle.io/status":"{}",%q:"c-1:%s"}},"spec":{"finalizers":["kubernetes"]},"status":{"phase":"Active"}}}`,
+		typ, name, strings.Join(labels, ","), projectLabel, project) + "\n"
+}
+
+// TestWatchPassesTheEventOfANewNamespaceWithLargeLabelsToAProjectMember checks
+// that a member of p-1 gets the ADDED event of a new namespace of p-1 with
+// labels above maxUndecidedEvent. The cached allowed set of the member does
+// not have the new name yet, so the filter decides at the project annotation.
+// A project member controls the labels of its namespaces.
+func TestWatchPassesTheEventOfANewNamespaceWithLargeLabelsToAProjectMember(t *testing.T) {
+	t.Parallel()
+	event := serverOrderEvent("ADDED", "new", "p-1", 800)
+	if len(event) <= maxUndecidedEvent {
+		t.Fatalf("the event has %d bytes, want more than %d", len(event), maxUndecidedEvent)
+	}
+	h := newHarness(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "a", project: "p-1"}),
+		projectsHandler("p-1"),
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", jsonContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, event)
+		},
+	))
+	h.upstream.setProjectNamespaces(steveNamespace{name: "a", project: "p-1"})
+
+	resp, body := h.do(t, h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if string(body) != event {
+		t.Errorf("body = %.160q, want the ADDED event of new", body)
+	}
+}
+
+// TestWatchKeepsTheProjectSelectorWhenANamespaceOfAnotherProjectHasItsLabel
+// checks that a namespace with the label of p-v, and the annotation of
+// another project, does not make p-v incomplete. The watch of a member of p-v
+// thus keeps its project selector, and the event filter drops the events of
+// that namespace.
+func TestWatchKeepsTheProjectSelectorWhenANamespaceOfAnotherProjectHasItsLabel(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "v-1", project: "p-v"}),
+		projectsHandler("p-v"),
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", jsonContentType)
+			w.WriteHeader(http.StatusOK)
+		},
+	))
+	h.upstream.setProjectNamespaces(steveNamespace{name: "v-1", project: "p-v"}, steveNamespace{name: "other", project: "p-v", annotated: "p-a"})
+
+	resp, _ := h.do(t, h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got, want := h.upstream.privileged(t).query.Get("labelSelector"), projectLabel+" in (p-v)"; got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
+	}
+}
+
+// TestWatchKeepsItsProjectSelectorWithALargeNamespaceOfAnotherProject checks
+// that a namespace of another project with the label of p-v, and with
+// metadata above maxSteveBody in total, does not end the project-selector
+// watch of a member of p-v.
+func TestWatchKeepsItsProjectSelectorWithALargeNamespaceOfAnotherProject(t *testing.T) {
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large namespace, and the timers of the parallel tests
+	// then fire late.
+	item := escapedNamespace(t, "other", "p-v", "c-1:p-a")
+	release := make(chan struct{})
+	defer close(release)
+	h := newHarnessOpt(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "v-1", project: "p-v"}),
+		projectsHandler("p-v"),
+		openWatch(release),
+	), shortTTL)
+	h.upstream.setProjectNamespaces(steveNamespace{name: "v-1", project: "p-v"})
+
+	reader := startWatch(t, h)
+	h.upstream.setProjectList(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", jsonContentType)
+		_, _ = io.WriteString(w, `{"kind":"PartialObjectMetadataList","apiVersion":"meta.k8s.io/v1","metadata":{},"items":[`+
+			`{"metadata":{"name":"v-1"`+steveNamespace{name: "v-1", project: "p-v"}.projectMetadata()+`}},`)
+		_, _ = w.Write(item)
+		_, _ = io.WriteString(w, `]}`)
+	})
+	wantOpenAfterTick(t, h, reader)
+	if got, want := privilegedWatches(h.upstream)[0].query.Get("labelSelector"), projectLabel+" in (p-v)"; got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
+	}
+	if got := len(privilegedWatches(h.upstream)); got != 1 {
+		t.Errorf("privileged watches = %d, want 1", got)
 	}
 }
 
@@ -264,7 +670,7 @@ func TestWatchPassesBookmark(t *testing.T) {
 // filteredOnEveryTransport runs events through the event filter of a chunked
 // watch and of an upgraded watch, with allow. It returns the events that reach
 // the client on each transport, each with the newline of the stream.
-func filteredOnEveryTransport(t *testing.T, allow func(string, map[string]string) bool, events ...string) map[string][]string {
+func filteredOnEveryTransport(t *testing.T, allow namespaceFilter, events ...string) map[string][]string {
 	t.Helper()
 	stream := []byte(strings.Join(events, "\n") + "\n")
 
@@ -289,7 +695,7 @@ func filteredOnEveryTransport(t *testing.T, allow func(string, map[string]string
 
 // wantFiltered checks that exactly want, in order, reach the client of each
 // transport when the upstream sends events.
-func wantFiltered(t *testing.T, allow func(string, map[string]string) bool, events, want []string) {
+func wantFiltered(t *testing.T, allow namespaceFilter, events, want []string) {
 	t.Helper()
 	lines := make([]string, 0, len(want))
 	for _, event := range want {
@@ -394,7 +800,7 @@ func TestWatchAllowsTableRowWithProjectLabel(t *testing.T) {
 	t.Parallel()
 	event := `{"type":"ADDED","object":{"kind":"Table","apiVersion":"meta.k8s.io/v1","metadata":{"resourceVersion":"1"},` +
 		`"rows":[{"cells":["z","Active","1h"],"object":{"kind":"PartialObjectMetadata","apiVersion":"meta.k8s.io/v1",` +
-		`"metadata":{"name":"z","labels":{"field.cattle.io/projectId":"p-1"}}}}]}}` + "\n"
+		`"metadata":{"name":"z","labels":{"field.cattle.io/projectId":"p-1"},"annotations":{"field.cattle.io/projectId":"c-1:p-1"}}}}]}}` + "\n"
 	h := newHarness(t, listUpstreamWithProjects(
 		steveLabeledHandler(steveNamespace{name: "a"}, steveNamespace{name: "b", project: "p-1"}),
 		projectsHandler("p-1"),
@@ -868,14 +1274,11 @@ func waitFor(condition func() bool) bool {
 const matchNothing = "kubernetes.io/metadata.name,!kubernetes.io/metadata.name"
 
 // namespaceLine returns the watch event of type for the namespace, with its
-// project label when project is not empty, and with the newline of the
-// stream.
+// project label and its project annotation when project is not empty, and
+// with the newline of the stream.
 func namespaceLine(eventType, name, project string) string {
-	labels := ""
-	if project != "" {
-		labels = `,"labels":{"` + projectLabel + `":"` + project + `"}`
-	}
-	return `{"type":"` + eventType + `","object":{"metadata":{"name":"` + name + `"` + labels + `}}}` + "\n"
+	return `{"type":"` + eventType + `","object":{"metadata":{"name":"` + name + `"` +
+		steveNamespace{name: name, project: project}.projectMetadata() + `}}}` + "\n"
 }
 
 // deletedLine returns the DELETED event that the service writes for a
@@ -1383,9 +1786,10 @@ func TestWatchWithoutSelectorDeletesALostNamespace(t *testing.T) {
 }
 
 // TestWatchDeletesEveryNamespaceWhenTheAllowedSetFetchIsDenied checks that the
-// ticker of a namespace watch takes a 401 or a 403 of the allowed-set fetch as
-// an empty allowed set, so the client gets the DELETED event of every
-// namespace. Any other failure keeps the stream as it is until the next tick.
+// ticker of a namespace watch takes a 403 of the allowed-set fetch as an empty
+// allowed set, so the client gets the DELETED event of every namespace. A 401
+// ends the stream, and any other failure keeps the stream as it is until the
+// next tick.
 func TestWatchDeletesEveryNamespaceWhenTheAllowedSetFetchIsDenied(t *testing.T) {
 	t.Parallel()
 	for _, test := range deniedFetches {
@@ -1412,10 +1816,188 @@ func TestWatchDeletesEveryNamespaceWhenTheAllowedSetFetchIsDenied(t *testing.T) 
 				wantNoEvent(t, reader)
 				return
 			}
+			if test.status == http.StatusUnauthorized {
+				wantEndWithoutEvent(t, reader)
+				return
+			}
 			if got := nextEvent(t, reader); got != deletedLine("a") {
 				t.Fatalf("event = %q, want the DELETED event %q", got, deletedLine("a"))
 			}
 		})
+	}
+}
+
+// wantEndWithoutEvent checks that the stream ends cleanly, without a further
+// event.
+func wantEndWithoutEvent(t *testing.T, reader *bufio.Reader) {
+	t.Helper()
+	select {
+	case got := <-readLine(reader):
+		if got.line != "" || !errors.Is(got.err, io.EOF) {
+			t.Fatalf("the stream gave the line %q with the error %v, want a clean end without an event", got.line, got.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stream stayed open")
+	}
+}
+
+// deletedToken answers Steve with steve until deleteToken runs, and with 401
+// after that, as Steve does for a deleted token.
+func deletedToken(steve http.HandlerFunc) (answer http.HandlerFunc, deleteToken func()) {
+	var deleted atomic.Bool
+	return func(w http.ResponseWriter, r *http.Request) {
+		if deleted.Load() {
+			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+			return
+		}
+		steve(w, r)
+	}, func() { deleted.Store(true) }
+}
+
+// TestUpgradedWatchEndOnA401ClosesItsUpstreamAndFreesItsSlot checks the end
+// of a websocket stream after a 401 of the re-read: the client gets only the
+// close frame with status 1000, the service closes the upstream connection
+// while the client keeps its connection, and the watch slot is free. The
+// service closes the client connection closeFrameWait after the end. That
+// close also ends the upstream connection. The test thus wants the end of the
+// upstream well before that time.
+func TestUpgradedWatchEndOnA401ClosesItsUpstreamAndFreesItsSlot(t *testing.T) {
+	t.Parallel()
+	upstreamDone := make(chan struct{})
+	event := eventLine("a")
+	steve, deleteToken := deletedToken(steveLabeledHandler(steveNamespace{name: "a"}))
+	h := newHarnessOpt(t, listUpstream(steve, func(w http.ResponseWriter, r *http.Request) {
+		hijacker, _ := w.(http.Hijacker)
+		conn, buffered, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		_, _ = buffered.Write(wsMessage("", event))
+		_ = buffered.Flush()
+		_, _ = io.Copy(io.Discard, conn)
+		close(upstreamDone)
+	}), shortTTL)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(h.proxy.URL, "http://"))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	req := h.request(t, http.MethodGet, listPath+"?watch=true", nil, http.Header{
+		"Authorization":         []string{callerToken},
+		"Connection":            []string{"Upgrade"},
+		"Upgrade":               []string{"websocket"},
+		"Sec-WebSocket-Key":     []string{"dGhlIHNhbXBsZSBub25jZQ=="},
+		"Sec-WebSocket-Version": []string{"13"},
+	})
+	if err := req.Write(conn); err != nil {
+		t.Fatalf("write the request: %v", err)
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, req)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("answer = %v, %v, want 101", resp, err)
+	}
+	if frame, err := readWSFrame(reader); err != nil || string(frame.payload) != string(event) {
+		t.Fatalf("first frame = %+v, %v, want the event of a", frame, err)
+	}
+	deleteToken()
+	h.clock.advance(time.Minute)
+
+	select {
+	case <-upstreamDone:
+	case <-time.After(closeFrameWait / 2):
+		t.Fatalf("the upstream connection stayed open after the end, watch slots = %d", h.svc.watches.reservedCount())
+	}
+	if !waitFor(func() bool { return h.svc.watches.reservedCount() == 0 }) {
+		t.Errorf("watch slots = %d after the end, want 0", h.svc.watches.reservedCount())
+	}
+	rest, _ := io.ReadAll(reader)
+	if !bytes.Equal(rest, closeFrame) {
+		t.Errorf("bytes after the 401 = % x, want only the close frame % x", rest, closeFrame)
+	}
+}
+
+// TestWatchEndsWhenTheAllowedSetFetchAnswers401 checks that the ticker of a
+// namespace watch ends the stream, without an event, when the re-read gets
+// the 401 of a deleted token. The stream does not open a new upstream watch.
+func TestWatchEndsWhenTheAllowedSetFetchAnswers401(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name       string
+		namespaces []steveNamespace
+		projects   []string
+	}{
+		{"without a selector", []steveNamespace{{name: "a"}}, nil},
+		{"with a project selector", []steveNamespace{{name: "a", project: "p-1"}}, []string{"p-1"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			defer close(release)
+
+			steve, deleteToken := deletedToken(steveLabeledHandler(test.namespaces...))
+			h := newHarnessOpt(t, listUpstreamWithProjects(steve, projectsHandler(test.projects...), openWatch(release)), shortTTL)
+			h.upstream.setProjectNamespaces(test.namespaces...)
+
+			reader := startWatch(t, h)
+			deleteToken()
+			h.clock.advance(time.Minute)
+
+			wantEndWithoutEvent(t, reader)
+			wantLog(t, h, "ended a namespace watch, because the allowed-set fetch answered 401", "cluster=c-1")
+			if got := len(privilegedWatches(h.upstream)); got != 1 {
+				t.Errorf("privileged watches = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestWatchOfADeletedTokenFetchesOncePerTTL checks that the events of an open
+// watch without a selector cost one allowed-set fetch per cache TTL after the
+// token of the caller is deleted, not one fetch per event. The ticker does
+// not run inside the test, because the cache TTL of the ticker is 15 s.
+func TestWatchOfADeletedTokenFetchesOncePerTTL(t *testing.T) {
+	t.Parallel()
+	const events = 5
+	send := make(chan struct{})
+	steve, deleteToken := deletedToken(steveHandler("a"))
+	h := newHarness(t, listUpstream(steve, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", jsonContentType)
+		w.WriteHeader(http.StatusOK)
+		writeWatchLines(w, nil)
+		<-send
+		for i := range events {
+			_, _ = io.WriteString(w, namespaceLine(watchAdded, "other-"+strconv.Itoa(i), ""))
+		}
+	}))
+
+	resp, err := h.proxy.Client().Do(h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	deleteToken()
+	h.clock.advance(defaultCacheTTL)
+	before := h.upstream.countPath(stevePath)
+	close(send)
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read the stream: %v", err)
+	}
+	if len(body) != 0 {
+		t.Errorf("body = %q, want no event", body)
+	}
+	if got := h.upstream.countPath(stevePath) - before; got != 1 {
+		t.Errorf("Steve requests for %d events = %d, want 1", events, got)
 	}
 }
 

@@ -133,8 +133,8 @@ func eventLine(name string) []byte {
 }
 
 // allowNames returns an allow function that accepts the given names only.
-func allowNames(names ...string) func(string, map[string]string) bool {
-	return func(name string, _ map[string]string) bool {
+func allowNames(names ...string) namespaceFilter {
+	return func(name string, _, _ string) bool {
 		for _, allowed := range names {
 			if name == allowed {
 				return true
@@ -208,28 +208,28 @@ type upgradeHarness struct {
 	registry *watchRegistry
 }
 
-func newUpgradeHarness(t *testing.T, source io.Reader, allow func(string, map[string]string) bool, m *metrics, subprotocol string) *upgradeHarness {
+func newUpgradeHarness(t *testing.T, source io.Reader, allow namespaceFilter, m *metrics, subprotocol string) *upgradeHarness {
 	t.Helper()
 	return newUpgradeHarnessWith(t, source, allow, m, subprotocol, "")
 }
 
 // newUpgradeHarnessWith is newUpgradeHarness with the websocket extensions of
 // the 101 answer.
-func newUpgradeHarnessWith(t *testing.T, source io.Reader, allow func(string, map[string]string) bool, m *metrics, subprotocol, extensions string) *upgradeHarness {
+func newUpgradeHarnessWith(t *testing.T, source io.Reader, allow namespaceFilter, m *metrics, subprotocol, extensions string) *upgradeHarness {
 	t.Helper()
 	return startUpgradeHarness(t, source, allow, m, subprotocol, extensions, testLogger())
 }
 
 // newLoggedUpgradeHarness is newUpgradeHarness with a logger that writes to
 // the returned buffer at the debug level.
-func newLoggedUpgradeHarness(t *testing.T, source io.Reader, allow func(string, map[string]string) bool, subprotocol string) (*upgradeHarness, *syncBuffer) {
+func newLoggedUpgradeHarness(t *testing.T, source io.Reader, allow namespaceFilter, subprotocol string) (*upgradeHarness, *syncBuffer) {
 	t.Helper()
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	return startUpgradeHarness(t, source, allow, testMetrics(t), subprotocol, "", logger), logs
 }
 
-func startUpgradeHarness(t *testing.T, source io.Reader, allow func(string, map[string]string) bool, m *metrics, subprotocol, extensions string, logger *slog.Logger) *upgradeHarness {
+func startUpgradeHarness(t *testing.T, source io.Reader, allow namespaceFilter, m *metrics, subprotocol, extensions string, logger *slog.Logger) *upgradeHarness {
 	t.Helper()
 	upstream := &fakeUpgrade{source: source, done: make(chan struct{})}
 	resp := &http.Response{
@@ -629,18 +629,64 @@ func TestUpgradedWatchSwapLogsNoExtensionValue(t *testing.T) {
 	}
 }
 
-// TestUpgradeEndsAboveTheBufferBound checks that a stream that never
-// completes an event ends with a close frame once the buffer passes the bound.
-func TestUpgradeEndsAboveTheBufferBound(t *testing.T) {
-	t.Parallel()
-	head := []byte(`{"type":"ADDED","object":{"metadata":{"name":"`)
-	pad := bytes.Repeat([]byte("x"), 400*1024)
-	source := wsStream("", append(head, pad...), pad, pad)
-	h, logs := newLoggedUpgradeHarness(t, bytes.NewReader(source), allowNames("a"), "")
+// TestUpgradeDropsALargeEventOfANamespaceThatTheCallerCannotSee checks that a
+// message with an event above 1 MiB of a namespace of another project, with
+// the project label of the caller, does not end the stream. The filter drops
+// that event, and the stream goes on with the next event, as plain JSON in a
+// text frame or as base64 text.
+func TestUpgradeDropsALargeEventOfANamespaceThatTheCallerCannotSee(t *testing.T) {
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large event, and the timers of the parallel tests
+	// then fire late.
+	large := []byte(largeEvent("other", "p-1", "c-1:p-2", 1100<<10) + "\n")
+	for _, subprotocol := range subprotocols {
+		t.Run(subprotocolName(subprotocol), func(t *testing.T) {
+			t.Parallel()
+			source := wsStream(subprotocol, eventLine("a"), large, eventLine("a"))
+			h, logs := newLoggedUpgradeHarness(t, bytes.NewReader(source), projectFilter("a"), subprotocol)
 
-	h.wantClosed(t)
-	if line := logs.String(); !strings.Contains(line, "without a complete event") {
-		t.Errorf("logs = %q, want the error of the buffer bound", line)
+			for range 2 {
+				if got := h.nextMessage(t, subprotocol); got != string(eventLine("a")) {
+					t.Fatalf("message = %.80q, want the event of a; log: %s", got, logs.String())
+				}
+			}
+		})
+	}
+}
+
+// TestUpgradeDropsATableRowWithoutAnObject checks that a websocket namespace
+// watch drops a table row without an object. The watch goes on with the next
+// event.
+func TestUpgradeDropsATableRowWithoutAnObject(t *testing.T) {
+	t.Parallel()
+	for _, subprotocol := range subprotocols {
+		t.Run(subprotocolName(subprotocol), func(t *testing.T) {
+			t.Parallel()
+			source := wsStream(subprotocol, []byte(tableEventWithoutObject), eventLine("a"))
+			h := newUpgradeHarness(t, bytes.NewReader(source), allowNames("a"), testMetrics(t), subprotocol)
+			if got := h.nextMessage(t, subprotocol); got != string(eventLine("a")) {
+				t.Errorf("message = %q, want only the event of a", got)
+			}
+		})
+	}
+}
+
+// TestUpgradePassesALargeEventOfTheCaller checks that an event above 1 MiB of
+// an allowed namespace reaches the caller as one message, with the event and
+// a newline.
+func TestUpgradePassesALargeEventOfTheCaller(t *testing.T) {
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large event, and the timers of the parallel tests
+	// then fire late.
+	large := []byte(largeEvent("a", "", "", 1100<<10) + "\n")
+	for _, subprotocol := range subprotocols {
+		t.Run(subprotocolName(subprotocol), func(t *testing.T) {
+			t.Parallel()
+			h := newUpgradeHarness(t, bytes.NewReader(wsStream(subprotocol, large)), projectFilter("a"), testMetrics(t), subprotocol)
+			if got := h.nextMessage(t, subprotocol); got != string(large) {
+				t.Errorf("message has %d bytes, want the %d bytes of the event", len(got), len(large))
+			}
+		})
 	}
 }
 

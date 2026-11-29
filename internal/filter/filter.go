@@ -55,8 +55,9 @@ type Config struct {
 	// rate, and at least 1.
 	FetchRate float64
 	// FetchRatePerCaller is the fetches per second that the rate limit of one
-	// caller credential allows, for a fetch of an allowed set. Zero selects 5.
-	// The burst is twice the rate, and at least 1.
+	// caller allows, for a fetch of an allowed set. A caller is a credential
+	// until a fetch resolves the user of that credential. After that fetch,
+	// the caller is that user. Zero selects 5. The burst is twice the rate, and at least 1.
 	FetchRatePerCaller float64
 	// Fanout answers a cluster-wide list of a namespaced kind with one
 	// request per allowed namespace. It is off by default, because it makes
@@ -131,8 +132,8 @@ type Service struct {
 	logger    *slog.Logger
 	now       func() time.Time
 	base      http.RoundTripper
-	// watchBase is the transport of the upstream watches of merged watches.
-	// Its sockets have a small receive buffer.
+	// watchBase is the transport of the upstream watches of merged watches
+	// and of namespace watches. Its sockets have a small receive buffer.
 	watchBase http.RoundTripper
 	cache     *cache
 	limiter   *limiter
@@ -164,6 +165,12 @@ type Service struct {
 	draining atomic.Bool
 	watches  *watchRegistry
 	clusters *clusterSet
+
+	// fetchSlots has the slots of the allowed-set fetches that run, of all
+	// callers and of each caller. fetchSlotWait is the longest wait of a
+	// fetch for its slots.
+	fetchSlots    *inflightSlots
+	fetchSlotWait time.Duration
 }
 
 // New returns a Service that proxies every request to the upstream. It answers
@@ -315,7 +322,7 @@ func New(cfg Config) (*Service, error) {
 		watchBase: wrapUpstream(watchBase, meterProvider, tracerProvider),
 		cache:     newCache(ttl, maxCacheEntries, now),
 		limiter:   newLimiter(fetchRate, fetchBurst, now),
-		callers:   newCallerLimiters(fetchRatePerCaller, fetchBurstPerCaller, maxCacheEntries, now),
+		callers:   newCallerLimiters(fetchRatePerCaller, fetchBurstPerCaller, maxCacheEntries, maxBoundCredentials, now),
 		metrics:   m,
 		watches:   newWatchRegistry(maxWatches, maxWatchesPerCaller),
 		clusters:  newClusterSet(),
@@ -333,7 +340,15 @@ func New(cfg Config) (*Service, error) {
 		maxEventSize:             maxEventSize,
 		eventWrites:              newEventWrites(),
 		contendedWriteTimeout:    contendedWriteTimeout,
+
+		fetchSlots:    newInflightSlots(maxParallelFetches, maxParallelFetchesPerCaller),
+		fetchSlotWait: fetchWaitCap,
 	}
+	// The namespace watches take their event slots from the pool of the
+	// merged watches, so one bound applies to the events of both.
+	svc.watches.eventSlots = svc.eventSlots
+	svc.watches.maxEventSize = maxEventSize
+	svc.watches.eventWriteTimeout = writeTimeout
 	svc.proxy = &httputil.ReverseProxy{
 		Rewrite:       svc.rewrite,
 		Transport:     svc,

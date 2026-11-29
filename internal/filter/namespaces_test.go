@@ -66,7 +66,15 @@ func TestListFiltersAfter403(t *testing.T) {
 		t.Errorf("native labelSelector = %q, want no selector", native.query.Get("labelSelector"))
 	}
 
-	steve := requests[1]
+	identity := requests[1]
+	if identity.method != http.MethodPost || identity.path != selfSubjectReviewPath {
+		t.Errorf("caller identity request = %s %q, want POST %q", identity.method, identity.path, selfSubjectReviewPath)
+	}
+	if identity.header.Get("Authorization") != callerToken {
+		t.Errorf("caller identity Authorization = %q, want %q", identity.header.Get("Authorization"), callerToken)
+	}
+
+	steve := requests[2]
 	if steve.method != http.MethodGet || steve.path != stevePath {
 		t.Errorf("allowed set request = %s %q, want GET %q", steve.method, steve.path, stevePath)
 	}
@@ -77,20 +85,12 @@ func TestListFiltersAfter403(t *testing.T) {
 		t.Errorf("allowed set Accept = %q, want application/json", steve.header.Get("Accept"))
 	}
 
-	projects := requests[2]
+	projects := requests[3]
 	if projects.method != http.MethodGet || projects.path != projectsPath {
 		t.Errorf("project list request = %s %q, want GET %q", projects.method, projects.path, projectsPath)
 	}
 	if projects.header.Get("Authorization") != callerToken {
 		t.Errorf("project list Authorization = %q, want %q", projects.header.Get("Authorization"), callerToken)
-	}
-
-	identity := requests[3]
-	if identity.method != http.MethodPost || identity.path != selfSubjectReviewPath {
-		t.Errorf("caller identity request = %s %q, want POST %q", identity.method, identity.path, selfSubjectReviewPath)
-	}
-	if identity.header.Get("Authorization") != callerToken {
-		t.Errorf("caller identity Authorization = %q, want %q", identity.header.Get("Authorization"), callerToken)
 	}
 
 	privileged := requests[4]
@@ -396,6 +396,94 @@ func TestListProjectSelectorOnACompleteProject(t *testing.T) {
 	}
 }
 
+// TestListNameSelectorWhenANamespaceOfAnotherProjectHasTheProjectLabel checks
+// that the list of a member of p-v gets the name selector when a namespace
+// of another project has the label of p-v. The project selector would match
+// that namespace.
+func TestListNameSelectorWhenANamespaceOfAnotherProjectHasTheProjectLabel(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "v-1", project: "p-v"}),
+		projectsHandler("p-v"),
+		namespaceListHandler,
+	))
+	h.upstream.setProjectNamespaces(steveNamespace{name: "v-1", project: "p-v"}, steveNamespace{name: "other", project: "p-v", annotated: "p-a"})
+
+	resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got, want := h.upstream.privileged(t).query.Get("labelSelector"), nameLabel+" in (v-1)"; got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
+	}
+}
+
+// TestListNameSelectorOnANamespaceWhoseLabelDisagreesWithItsAnnotation checks
+// that an allowed namespace with the label of p-1, and the annotation of p-2,
+// counts as a namespace outside the projects of the caller.
+func TestListNameSelectorOnANamespaceWhoseLabelDisagreesWithItsAnnotation(t *testing.T) {
+	t.Parallel()
+	a := steveNamespace{name: "a", project: "p-1", annotated: "p-2"}
+	h := newHarness(t, listUpstreamWithProjects(steveLabeledHandler(a), projectsHandler("p-1", "p-2"), namespaceListHandler))
+	h.upstream.setProjectNamespaces(a)
+
+	resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got, want := h.upstream.privileged(t).query.Get("labelSelector"), nameLabel+" in (a)"; got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
+	}
+}
+
+// TestListNameSelectorWhenAProjectPageIsTooLarge checks that a privileged
+// list of the candidate projects above a size limit gives the name selector,
+// not a failed fetch. A member of another project can put the label of p-v
+// on many namespaces with large metadata.
+func TestListNameSelectorWhenAProjectPageIsTooLarge(t *testing.T) {
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large page, and the timers of the parallel tests
+	// then fire late.
+	for _, test := range []struct {
+		name  string
+		count int
+		size  int
+		text  string
+	}{
+		{"a string above the token limit", 1, maxSteveBody, "a string or a number is larger than"},
+		{"a page above the page limit", maxStevePage/(maxSteveBody/2) + 1, maxSteveBody / 2, "a page is larger than"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t, listUpstreamWithProjects(
+				steveLabeledHandler(steveNamespace{name: "v-1", project: "p-v"}),
+				projectsHandler("p-v"),
+				namespaceListHandler,
+			))
+			h.upstream.setProjectList(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", jsonContentType)
+				note := strings.Repeat("x", test.size)
+				_, _ = io.WriteString(w, `{"kind":"PartialObjectMetadataList","apiVersion":"meta.k8s.io/v1","metadata":{},"items":[`+
+					`{"metadata":{"name":"v-1"`+steveNamespace{name: "v-1", project: "p-v"}.projectMetadata()+`}}`)
+				for i := range test.count {
+					_, _ = fmt.Fprintf(w, `,{"metadata":{"name":"other-%d","labels":{%q:"p-v"},"annotations":{%q:"c-1:p-a","note":%q}}}`,
+						i, projectLabel, projectLabel, note)
+				}
+				_, _ = io.WriteString(w, `]}`)
+			})
+
+			resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if got, want := h.upstream.privileged(t).query.Get("labelSelector"), nameLabel+" in (v-1)"; got != want {
+				t.Errorf("labelSelector = %q, want %q", got, want)
+			}
+			wantLog(t, h, "the namespace list of the projects of the caller is too large", "cluster=c-1", test.text)
+		})
+	}
+}
+
 // TestWatchDropsAnotherNamespaceOfAPartialProject is
 // TestListNameSelectorOnAPartialProject for a watch: the privileged watch
 // gets no selector, and the event filter drops the event of team-b.
@@ -492,8 +580,8 @@ func TestListSteveDeniesCallerGetsNative403(t *testing.T) {
 			}
 
 			requests := h.upstream.all()
-			if len(requests) != 2 {
-				t.Fatalf("upstream requests = %d, want 2", len(requests))
+			if len(requests) != 3 {
+				t.Fatalf("upstream requests = %d, want 3: the native list, the caller identity, and Steve", len(requests))
 			}
 			for _, request := range requests {
 				if request.header.Get("Authorization") == serviceAuth {
@@ -558,7 +646,7 @@ func TestListStevePagination(t *testing.T) {
 	if len(requests) != 6 {
 		t.Fatalf("upstream requests = %d, want 6", len(requests))
 	}
-	if got := requests[2].query.Get("continue"); got != "t1" {
+	if got := requests[3].query.Get("continue"); got != "t1" {
 		t.Errorf("second allowed set continue = %q, want t1", got)
 	}
 	want := "kubernetes.io/metadata.name in (a,b,c)"
@@ -577,42 +665,143 @@ func TestListSteveRequestExcludesManagedFields(t *testing.T) {
 	}
 
 	requests := h.upstream.all()
-	steve := requests[1]
+	steve := requests[2]
 	if got := steve.query.Get("exclude"); got != "metadata.managedFields" {
 		t.Errorf("allowed set exclude = %q, want %q", got, "metadata.managedFields")
 	}
-	projects := requests[2]
+	projects := requests[3]
 	if _, ok := projects.query["exclude"]; ok {
 		t.Error("the project list request has an exclude parameter")
 	}
 }
 
-func TestListSteveBodyTooLarge(t *testing.T) {
-	t.Parallel()
-	huge := fmt.Sprintf(`{"type":"collection","data":[{"id":"a","metadata":{"name":"%s"}}]}`, strings.Repeat("x", maxSteveBody))
-	h := newHarness(t, listUpstream(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, huge)
-	}, namespaceListHandler))
-
-	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+// wantBadGateway checks that the answer is a 502 Status with a message that
+// contains text.
+func wantBadGateway(t *testing.T, resp *http.Response, body []byte, text string) {
+	t.Helper()
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", resp.StatusCode)
 	}
-
 	var status struct {
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(body, &status); err != nil {
 		t.Fatalf("parse status body %q: %v", body, err)
 	}
-	want := fmt.Sprintf("allowed set response is larger than %d bytes", maxSteveBody)
-	if !strings.Contains(status.Message, want) {
-		t.Errorf("message = %q, want to contain %q", status.Message, want)
+	if !strings.Contains(status.Message, text) {
+		t.Errorf("message = %q, want to contain %q", status.Message, text)
 	}
 }
 
-func TestListProjectsBodyTooLarge(t *testing.T) {
+// steveItems answers Steve with count namespaces, each with an annotation of
+// size bytes. The handler writes the page in parts, so the page is never in
+// the memory of the test as a whole.
+func steveItems(count, size int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		value := strings.Repeat("x", size)
+		_, _ = io.WriteString(w, `{"type":"collection","data":[`)
+		for i := range count {
+			if i > 0 {
+				_, _ = io.WriteString(w, ",")
+			}
+			_, _ = fmt.Fprintf(w, `{"id":"ns-%d","metadata":{"name":"ns-%d","annotations":{"note":%q}}}`, i, i, value)
+		}
+		_, _ = io.WriteString(w, `]}`)
+	}
+}
+
+// TestListSteveTokenTooLarge checks that a string of a Steve item above
+// maxSteveBody fails the fetch, because the decoder holds one token in memory.
+func TestListSteveTokenTooLarge(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, listUpstream(steveItems(1, maxSteveBody), namespaceListHandler))
+
+	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	wantBadGateway(t, resp, body, fmt.Sprintf("allowed set response: a string or a number is larger than %d bytes", maxSteveBody))
+}
+
+// TestListStevePageTooLarge checks that a Steve page above maxStevePage fails
+// the fetch, also when each string is below maxSteveBody.
+func TestListStevePageTooLarge(t *testing.T) {
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large page, and the timers of the parallel tests
+	// then fire late.
+	h := newHarness(t, listUpstream(steveItems(maxStevePage/(maxSteveBody/2)+1, maxSteveBody/2), namespaceListHandler))
+
+	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	wantBadGateway(t, resp, body, fmt.Sprintf("allowed set response: a page is larger than %d bytes", maxStevePage))
+}
+
+// TestListStevePageAboveTheTokenLimit checks that a Steve page above
+// maxSteveBody, with strings below it, gives the allowed set. The decoder thus
+// does not hold the whole page in memory.
+func TestListStevePageAboveTheTokenLimit(t *testing.T) {
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large page, and the timers of the parallel tests
+	// then fire late.
+	const count = 5
+	h := newHarness(t, listUpstream(steveItems(count, maxSteveBody/2), namespaceListHandler))
+
+	resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	want := nameLabel + " in (ns-0,ns-1,ns-2,ns-3,ns-4)"
+	if got := h.upstream.privileged(t).query.Get("labelSelector"); got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
+	}
+}
+
+// escapedNamespace returns the JSON of a namespace with the project label
+// label, the project annotation annotation, and a 256 KiB annotation of
+// control bytes, as the API server encodes it. The API server limits the
+// annotations by their total size in bytes, and JSON writes each control
+// byte as six bytes. About 600 KiB of short labels put the namespace above
+// maxSteveBody in total, while each string stays below it.
+func escapedNamespace(t *testing.T, name, label, annotation string) []byte {
+	t.Helper()
+	annotations := map[string]string{projectLabel: annotation}
+	annotations["x"] = strings.Repeat("\x01", 256<<10-len(projectLabel)-len(annotation)-1)
+	labels := map[string]string{projectLabel: label}
+	for i := 0; i < 60000; i++ {
+		labels[fmt.Sprintf("l%d", i)] = ""
+	}
+	raw, err := json.Marshal(map[string]any{"id": name, "metadata": map[string]any{"name": name, "labels": labels, "annotations": annotations}})
+	if err != nil {
+		t.Fatalf("marshal the namespace: %v", err)
+	}
+	if len(raw) <= maxSteveBody {
+		t.Fatalf("the namespace has %d bytes, want more than %d", len(raw), maxSteveBody)
+	}
+	return raw
+}
+
+// TestListAllowsANamespaceAboveTheTokenLimitInTotal checks that a namespace
+// whose metadata is above maxSteveBody in total, with each string below it,
+// is in the allowed set.
+func TestListAllowsANamespaceAboveTheTokenLimitInTotal(t *testing.T) {
+	// We run this test alone. Under the race detector, the filter uses most of
+	// the CPU to read its large page, and the timers of the parallel tests
+	// then fire late.
+	item := escapedNamespace(t, "a", "p-a", "c-1:p-a")
+	h := newHarness(t, listUpstream(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"type":"collection","data":[`)
+		_, _ = w.Write(item)
+		_, _ = io.WriteString(w, `]}`)
+	}, namespaceListHandler))
+
+	resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got, want := h.upstream.privileged(t).query.Get("labelSelector"), nameLabel+" in (a)"; got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
+	}
+}
+
+func TestListProjectsTokenTooLarge(t *testing.T) {
 	t.Parallel()
 	huge := fmt.Sprintf(`{"type":"collection","data":[{"id":"local:%s"}]}`, strings.Repeat("x", maxSteveBody))
 	h := newHarness(t, listUpstreamWithProjects(steveHandler("a"), func(w http.ResponseWriter, r *http.Request) {
@@ -621,20 +810,7 @@ func TestListProjectsBodyTooLarge(t *testing.T) {
 	}, namespaceListHandler))
 
 	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502", resp.StatusCode)
-	}
-
-	var status struct {
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(body, &status); err != nil {
-		t.Fatalf("parse status body %q: %v", body, err)
-	}
-	want := fmt.Sprintf("project list response is larger than %d bytes", maxSteveBody)
-	if !strings.Contains(status.Message, want) {
-		t.Errorf("message = %q, want to contain %q", status.Message, want)
-	}
+	wantBadGateway(t, resp, body, fmt.Sprintf("project list response: a string or a number is larger than %d bytes", maxSteveBody))
 }
 
 func TestListTooManyAllowedNames(t *testing.T) {

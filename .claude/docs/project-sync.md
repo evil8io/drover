@@ -489,6 +489,8 @@ The service writes the status lines only when it writes the status. With `--trus
 
 ## Telemetry
 
+The service writes JSON logs to stderr. When the file `/sys/fs/cgroup/memory.max` contains a number and `GOMEMLIMIT` is not set, the service writes an `info` line with the field `limit_bytes` at the start. The field contains the soft memory limit of the Go runtime, 90 percent of that number.
+
 When `--otlp-endpoint` is set, the service produces a span named `reconcile` for each reconcile run. It produces a span named `patch_namespace` for each patch request of a namespace. That span has the attributes `drover.cluster`, `drover.origin`, and `k8s.namespace.name`. The `drover.origin` value is `reconcile`, `watch`, or `project`.
 
 With `--openbao-address`, the service also produces a span named `openbao_login` for the OpenBao login. It produces a span named `openbao_config` for the config write of one cluster, with the attribute `drover.cluster`. The service exports these metrics:

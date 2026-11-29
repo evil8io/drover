@@ -2,6 +2,7 @@ package filter
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,66 +28,10 @@ const (
 	tableKind = "Table"
 )
 
-// watchEvent is the part of a watch event that the filter reads. The filter
-// re-emits the raw bytes of a passed event, not a re-encoding of this struct.
-// A table event has kind Table, and one row per object. Any other event has
-// its name and its labels directly under the object.
-type watchEvent struct {
-	Type   string `json:"type"`
-	Object struct {
-		Kind     string `json:"kind"`
-		Metadata struct {
-			Name   string            `json:"name"`
-			Labels map[string]string `json:"labels"`
-		} `json:"metadata"`
-		Rows []struct {
-			Object struct {
-				Metadata struct {
-					Name   string            `json:"name"`
-					Labels map[string]string `json:"labels"`
-				} `json:"metadata"`
-			} `json:"object"`
-		} `json:"rows"`
-	} `json:"object"`
-}
-
-// eventAllowed reports whether allow accepts every row of a table event, or
-// the object of any other event. A table event with no row passes, because no
-// name reaches the caller.
-func eventAllowed(event watchEvent, allow func(name string, labels map[string]string) bool) bool {
-	if event.Object.Kind != tableKind {
-		return allow(event.Object.Metadata.Name, event.Object.Metadata.Labels)
-	}
-	for _, row := range event.Object.Rows {
-		if !allow(row.Object.Metadata.Name, row.Object.Metadata.Labels) {
-			return false
-		}
-	}
-	return true
-}
-
-// filterEvent decodes raw, and reports whether the event filter passes it to
-// the client. An ERROR event passes with a Status only, because the client
-// needs the Status of the upstream, for example the 410 that asks for a new
-// list. An event of an unknown type and a value that does not decode are
-// dropped, because the filter cannot check what they contain.
-func filterEvent(raw json.RawMessage, allow func(name string, labels map[string]string) bool) (watchEvent, bool) {
-	var event watchEvent
-	if json.Unmarshal(raw, &event) != nil {
-		return event, false
-	}
-	switch event.Type {
-	case watchAdded, watchModified, watchDeleted:
-		return event, eventAllowed(event, allow)
-	case watchBookmark:
-		return event, eventAllowed(event, func(name string, labels map[string]string) bool {
-			return name == "" || allow(name, labels)
-		})
-	case watchError:
-		return event, event.Object.Kind == statusKind
-	}
-	return event, false
-}
+// namespaceFilter reports whether the caller may see the namespace of an
+// event. It gets the name and the two project values of that namespace. The event filter asks with the name alone
+// first, with empty project values.
+type namespaceFilter func(name, label, annotation string) bool
 
 // watchStream is one open watch stream. upgraded marks a stream of a
 // websocket connection, which needs a close frame before the pipe ends. lock,
@@ -115,6 +60,13 @@ type watchRegistry struct {
 	maxWatches          int
 	maxWatchesPerCaller int
 
+	// eventSlots bounds the events of the namespace watches in memory that
+	// are above maxUndecidedEvent, with maxEventSize for one event. An event
+	// write with a slot ends its stream after eventWriteTimeout.
+	eventSlots        *inflightSlots
+	maxEventSize      int
+	eventWriteTimeout time.Duration
+
 	mu       sync.Mutex
 	streams  map[*io.PipeWriter]*watchStream
 	reserved int
@@ -127,6 +79,25 @@ func newWatchRegistry(maxWatches, maxWatchesPerCaller int) *watchRegistry {
 		maxWatchesPerCaller: maxWatchesPerCaller,
 		streams:             make(map[*io.PipeWriter]*watchStream),
 		callers:             make(map[string]int),
+		eventSlots:          newInflightSlots(mergedEventSlots, mergedEventSlotsPerCaller),
+		maxEventSize:        maxMergedEventSize,
+		eventWriteTimeout:   mergedWriteTimeout,
+	}
+}
+
+// namespaceEvents returns the event reader of a namespace watch of the caller
+// of slot, from body. A wait for an event slot ends with ctx.
+func (r *watchRegistry) namespaceEvents(ctx context.Context, body io.Reader, allow namespaceFilter, slot *watchSlot) *namespaceEvents {
+	caller := ""
+	if slot != nil {
+		caller = slot.caller
+	}
+	return &namespaceEvents{
+		scan:     newEventScanner(body),
+		allow:    allow,
+		takeSlot: func() bool { return r.eventSlots.acquire(ctx, caller) },
+		freeSlot: func() { r.eventSlots.release(caller) },
+		limit:    r.maxEventSize,
 	}
 }
 
@@ -418,8 +389,8 @@ func (r *watchRelay) swap(resp *http.Response) error {
 }
 
 // filterWatchBody reads a namespace watch stream from upstream, and returns a
-// stream with only the events that filterEvent passes with allow, plus the
-// relay of that stream. It registers the write side in registry with slot
+// stream with only the events that the event filter passes with allow, plus
+// the relay of that stream. It registers the write side in registry with slot
 // while the goroutine runs, so a drain and the tracker of the allowed set can
 // end the stream. A read of upstream that fails after a swap of the relay goes
 // on with the new upstream. The goroutine ends, and closes the current
@@ -428,10 +399,14 @@ func (r *watchRelay) swap(resp *http.Response) error {
 // reader closed it or the registry ended it. It raises
 // drover.filter.watches.open while the stream is open, and counts a dropped
 // event on cluster in drover.filter.events.dropped.
-func filterWatchBody(ctx context.Context, upstream io.ReadCloser, allow func(name string, labels map[string]string) bool, logger *slog.Logger, registry *watchRegistry, slot *watchSlot, metrics *metrics, cluster string) (io.ReadCloser, *watchRelay) {
+func filterWatchBody(ctx context.Context, upstream io.ReadCloser, allow namespaceFilter, logger *slog.Logger, registry *watchRegistry, slot *watchSlot, metrics *metrics, cluster string) (io.ReadCloser, *watchRelay) {
 	reader, writer := io.Pipe()
 	relay := &watchRelay{writer: writer, chunked: newUpstreamHolder(upstream)}
-	registry.add(writer, false, slot, nil, relay.chunked.finish)
+	streamCtx, cancel := context.WithCancel(ctx)
+	registry.add(writer, false, slot, nil, func() {
+		relay.chunked.finish()
+		cancel()
+	})
 	metrics.watchOpened(ctx)
 
 	go func() {
@@ -439,35 +414,98 @@ func filterWatchBody(ctx context.Context, upstream io.ReadCloser, allow func(nam
 			registry.remove(writer)
 			metrics.watchClosed(ctx)
 			relay.chunked.finish()
+			cancel()
 			clientConnOf(ctx).closeAfterEnd()
 		}()
 
 		body, generation := relay.chunked.current()
-		decoder := json.NewDecoder(body)
+		events := registry.namespaceEvents(streamCtx, body, allow, slot)
 		for {
-			var raw json.RawMessage
-			if err := decoder.Decode(&raw); err != nil {
+			blocks, pass, err := events.next()
+			switch {
+			case errors.Is(err, errLostEvent), errors.Is(err, errEventTooLarge):
+				expireOversizedEvent(ctx, relay, registry, logger, cluster, err)
+				return
+			case err != nil:
 				next, swapped, ok := relay.chunked.next(generation)
 				if !ok {
 					_ = writer.CloseWithError(err)
 					return
 				}
 				generation = swapped
-				decoder = json.NewDecoder(next)
+				events.scan = newEventScanner(next)
 				continue
-			}
-
-			if event, pass := filterEvent(raw, allow); !pass {
+			case !pass:
 				metrics.eventDropped(ctx, cluster)
-				logger.DebugContext(ctx, "dropped a watch event", "kind", event.Object.Kind, "namespace", event.Object.Metadata.Name)
+				logger.DebugContext(ctx, "dropped a watch event", "kind", events.cur.kind, "namespace", events.cur.object.name)
 				continue
 			}
-
-			if _, err := relay.Write(append(raw, '\n')); err != nil {
+			err = relay.writeEvent(registry, events.cur.slotted, nil, blocks)
+			events.release()
+			if err != nil {
 				return
 			}
 		}
 	}()
 
 	return reader, relay
+}
+
+// expireOversizedEvent ends the stream of relay after an ERROR event with the
+// Status 410 Expired. The reason is that the event filter cannot pass an
+// event of a namespace of the caller. The client then lists again. The list
+// has that namespace. A client that watches again from its last resourceVersion
+// would get the same event again.
+func expireOversizedEvent(ctx context.Context, relay *watchRelay, registry *watchRegistry, logger *slog.Logger, cluster string, err error) {
+	_ = relay.emit(expiredEvent(serviceName + ": an event of the namespace watch is above the size limit"))
+	logger.WarnContext(ctx, "ended a namespace watch, because an event of a namespace of the caller is above the size limit",
+		"cluster", cluster, "error", err.Error())
+	registry.end(relay.writer)
+}
+
+// writeEvent writes the blocks of one event that passes, and a newline, to
+// the stream of the client in one piece. For a nil form, it writes the event
+// as a line of a chunked stream. For any other form, it writes the event as
+// one message of that form. For an event with an event slot, it ends the
+// stream when the client does not take the event within the event write
+// timeout. The slot thus comes back.
+func (r *watchRelay) writeEvent(registry *watchRegistry, slotted bool, form *messageForm, blocks [][]byte) error {
+	if slotted {
+		stall := time.AfterFunc(registry.eventWriteTimeout, func() { registry.end(r.writer) })
+		defer stall.Stop()
+	}
+	if last := len(blocks) - 1; last >= 0 && cap(blocks[last]) > len(blocks[last]) {
+		blocks[last] = append(blocks[last], '\n')
+	} else {
+		blocks = append(blocks, []byte{'\n'})
+	}
+	size := 0
+	for _, block := range blocks {
+		size += len(block)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out io.Writer = r.writer
+	var encoder io.WriteCloser
+	if form != nil {
+		if form.encoded {
+			size = base64.StdEncoding.EncodedLen(size)
+		}
+		if _, err := r.writer.Write(dataFrameHeader(form.opcode, size)); err != nil {
+			return err
+		}
+		if form.encoded {
+			encoder = base64.NewEncoder(base64.StdEncoding, r.writer)
+			out = encoder
+		}
+	}
+	for _, block := range blocks {
+		if _, err := out.Write(block); err != nil {
+			return err
+		}
+	}
+	if encoder != nil {
+		return encoder.Close()
+	}
+	return nil
 }

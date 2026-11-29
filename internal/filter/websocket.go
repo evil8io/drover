@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -42,8 +41,8 @@ const (
 	opcodePing  = 0x9
 	opcodePong  = 0xA
 
-	// maxBuffer is the largest number of bytes that the filter holds for one
-	// stream, in the message it assembles and in the stream buffer.
+	// maxBuffer is the largest payload of a frame of the client of a merged
+	// watch that the service reads.
 	maxBuffer = 1 << 20
 	// maxControlPayload is the payload limit of RFC 6455 for a control frame.
 	maxControlPayload = 125
@@ -104,7 +103,7 @@ func (u *upgradedWatch) Close() error {
 // registry then has no stream, and slot stays with the caller. The stream
 // ends at once, with a close frame and no event, when the answer names a
 // websocket extension.
-func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(name string, labels map[string]string) bool, logger *slog.Logger, registry *watchRegistry, slot *watchSlot, metrics *metrics, cluster string) (*watchRelay, error) {
+func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow namespaceFilter, logger *slog.Logger, registry *watchRegistry, slot *watchSlot, metrics *metrics, cluster string) (*watchRelay, error) {
 	upstream, ok := resp.Body.(io.ReadWriteCloser)
 	if !ok {
 		return nil, fmt.Errorf("the upgraded watch has a read-only body of type %T", resp.Body)
@@ -117,7 +116,13 @@ func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(nam
 
 	reader, writer := io.Pipe()
 	relay := &watchRelay{writer: writer, upgraded: newUpstreamHolder(upstream)}
-	registry.add(writer, true, slot, &relay.mu, relay.upgraded.finish)
+	// The end of the stream also ends a wait of the event filter for an
+	// event slot.
+	streamCtx, cancel := context.WithCancel(ctx)
+	registry.add(writer, true, slot, &relay.mu, func() {
+		relay.upgraded.finish()
+		cancel()
+	})
 	metrics.watchOpened(ctx)
 	resp.Body = &upgradedWatch{PipeReader: reader, upstream: relay.upgraded}
 
@@ -125,6 +130,7 @@ func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(nam
 		registry.remove(writer)
 		metrics.watchClosed(ctx)
 		relay.upgraded.finish()
+		cancel()
 		clientConnOf(ctx).closeAfterEnd()
 	}
 
@@ -140,21 +146,26 @@ func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(nam
 	}
 
 	filter := &frameFilter{
-		ctx:     ctx,
-		src:     bufio.NewReader(upstream),
-		dst:     relay,
-		base64:  subprotocol == base64Subprotocol,
-		allow:   allow,
-		logger:  logger,
-		metrics: metrics,
-		cluster: cluster,
+		ctx:      ctx,
+		src:      bufio.NewReader(upstream),
+		dst:      relay,
+		base64:   subprotocol == base64Subprotocol,
+		logger:   logger,
+		metrics:  metrics,
+		cluster:  cluster,
+		registry: registry,
 	}
+	filter.events = registry.namespaceEvents(streamCtx, filter, allow, slot)
 
 	go func() {
 		defer end()
 		_, generation := relay.upgraded.current()
 		for {
 			err := filter.run()
+			if errors.Is(err, errLostEvent) || errors.Is(err, errEventTooLarge) {
+				expireOversizedEvent(ctx, relay, registry, logger, cluster, err)
+				return
+			}
 			if err != nil && filter.writeErr == nil {
 				if next, swapped, ok := relay.upgraded.next(generation); ok {
 					generation = swapped
@@ -200,34 +211,66 @@ func websocketKey() string {
 	return base64.StdEncoding.EncodeToString(key)
 }
 
+// messageForm is the opcode of a websocket message, and whether its payload
+// is base64 text.
+type messageForm struct {
+	opcode  byte
+	encoded bool
+}
+
+// formAt is the form of the message whose payload starts at offset of the
+// decoded stream.
+type formAt struct {
+	offset int64
+	form   messageForm
+}
+
+// errUpstreamClose marks the close frame of the upstream, a clean end of the
+// stream.
+var errUpstreamClose = errors.New("the upstream sent a close frame")
+
 // frameFilter reads the RFC 6455 frames of a namespace watch, and writes the
 // events that pass to dst.
 //
 // The API server sends one event per text frame, as plain JSON, under every
 // subprotocol. A proxy can re-slice the newline-delimited stream, or send it
-// as base64 text. The filter therefore assembles a message from its frames,
-// decides its form, and appends the bytes to a stream buffer. It then takes
-// one complete event at a time from that buffer, and it writes each event
-// that passes as a new message of its own, in the form of the last message.
+// as base64 text. The filter therefore reads the payload of each message as a
+// stream of bytes. It decodes a base64 message on the way. The event filter
+// of a chunked watch reads that stream, so a message does not have a size
+// limit. An event of a namespace that the caller cannot see costs only the
+// walk of the event filter. The filter writes each event that passes as a new
+// message of its own. That message has the form of the upstream message that
+// has the end of the event.
 type frameFilter struct {
-	ctx     context.Context
-	src     *bufio.Reader
-	dst     io.Writer
-	base64  bool
-	allow   func(name string, labels map[string]string) bool
-	logger  *slog.Logger
-	metrics *metrics
-	cluster string
+	ctx      context.Context
+	src      *bufio.Reader
+	dst      *watchRelay
+	base64   bool
+	logger   *slog.Logger
+	metrics  *metrics
+	cluster  string
+	registry *watchRegistry
+	events   *namespaceEvents
 
-	message []byte
-	buffer  []byte
-
-	// messageOpcode is the opcode of the first frame of the message that
-	// the filter assembles. opcode and encoded are the form of the last
-	// complete message.
-	messageOpcode byte
-	opcode        byte
-	encoded       bool
+	// header is the header of the data frame that the filter reads. left is
+	// the count of its payload bytes that the filter did not read. maskAt is
+	// the position of the next payload byte for the mask.
+	header frameHeader
+	left   uint64
+	maskAt uint64
+	// inMessage is true from the first frame of a message to the end of
+	// its last frame. decided is true once the filter knows the form of the
+	// message.
+	inMessage bool
+	decided   bool
+	form      messageForm
+	// pending is the base64 text of the message that the filter did not
+	// decode yet, at most 3 bytes between two reads.
+	pending []byte
+	// decoded is the count of the bytes that Read returned. forms has the
+	// form of each message by the offset of its first byte.
+	decoded int64
+	forms   []formAt
 
 	// writeErr is the error of a failed write to dst. The stream then ends,
 	// also after a swap of the upstream.
@@ -239,31 +282,54 @@ type frameFilter struct {
 // incomplete event, because the new upstream does not continue them.
 func (f *frameFilter) restart(src io.Reader) {
 	f.src = bufio.NewReader(src)
-	f.message, f.messageOpcode, f.buffer = nil, opcodeContinuation, nil
+	f.left, f.inMessage, f.decided, f.pending = 0, false, false, nil
+	f.decoded, f.forms = 0, nil
+	f.events.scan = newEventScanner(f)
 }
 
-// run reads frames until the upstream ends, the write side fails, or the
-// upstream sends a close frame. A close frame gives a nil error, so the
-// caller of the stream gets a plain end of the stream.
+// run filters the events of the upstream until the upstream ends, the write
+// side fails, or the upstream sends a close frame. A close frame gives a nil
+// error, so the caller of the stream gets a plain end of the stream.
 func (f *frameFilter) run() error {
 	for {
-		header, err := readFrameHeader(f.src)
-		if err != nil {
+		blocks, pass, err := f.events.next()
+		switch {
+		case errors.Is(err, errUpstreamClose):
+			return nil
+		case errors.Is(err, errNotAnEvent):
+			return fmt.Errorf("decode a websocket watch event: %w", err)
+		case err != nil:
 			return err
 		}
-		if header.opcode >= opcodeClose {
-			if err := f.forwardControl(header); err != nil {
-				return err
-			}
-			if header.opcode == opcodeClose {
-				return nil
-			}
+		if !pass {
+			f.metrics.eventDropped(f.ctx, f.cluster)
+			f.logger.DebugContext(f.ctx, "dropped a watch event",
+				"kind", f.events.cur.kind, "namespace", f.events.cur.object.name)
 			continue
 		}
-		if err := f.readData(header); err != nil {
+		form := f.formAt(f.events.scan.consumed - 1)
+		err = f.dst.writeEvent(f.registry, f.events.cur.slotted, &form, blocks)
+		f.events.release()
+		if err != nil {
+			f.writeErr = err
 			return err
 		}
 	}
+}
+
+// formAt returns the form of the message that has the byte at offset of the
+// decoded stream. It forgets the forms of the messages before it.
+func (f *frameFilter) formAt(offset int64) messageForm {
+	i := len(f.forms) - 1
+	for i > 0 && f.forms[i].offset > offset {
+		i--
+	}
+	if i < 0 {
+		return messageForm{opcode: opcodeText}
+	}
+	form := f.forms[i].form
+	f.forms = append(f.forms[:0], f.forms[i:]...)
+	return form
 }
 
 // upstreamEnded reports whether err of run is a normal end of the stream: a
@@ -276,6 +342,136 @@ func (f *frameFilter) upstreamEnded(err error) bool {
 		errors.Is(err, io.ErrClosedPipe) ||
 		errors.Is(err, net.ErrClosed) ||
 		f.ctx.Err() != nil
+}
+
+// Read returns the next bytes of the payloads of the data messages of the
+// upstream, after the base64 decode of a base64 message. It passes a close,
+// a ping, or a pong frame to the caller at once, also while a message is
+// still incomplete. It returns errUpstreamClose after a close frame.
+func (f *frameFilter) Read(p []byte) (int, error) {
+	for {
+		if f.left > 0 || len(f.pending) > 0 && f.messageEnded() {
+			n, err := f.readPayload(p)
+			if n > 0 || err != nil {
+				f.decoded += int64(n)
+				return n, err
+			}
+			continue
+		}
+		if f.messageEnded() {
+			f.inMessage = false
+		}
+		header, err := readFrameHeader(f.src)
+		if err != nil {
+			return 0, err
+		}
+		if header.opcode >= opcodeClose {
+			if err := f.forwardControl(header); err != nil {
+				return 0, err
+			}
+			if header.opcode == opcodeClose {
+				return 0, errUpstreamClose
+			}
+			continue
+		}
+		switch header.opcode {
+		case opcodeText, opcodeBinary:
+			if f.inMessage {
+				return 0, errors.New("websocket message starts before the end of the message before it")
+			}
+			f.inMessage, f.decided, f.form = true, false, messageForm{opcode: header.opcode}
+		case opcodeContinuation:
+			if !f.inMessage {
+				return 0, errors.New("websocket message starts with a continuation frame")
+			}
+		default:
+			return 0, fmt.Errorf("websocket frame has the reserved opcode %#x", header.opcode)
+		}
+		f.header, f.left, f.maskAt = header, header.length, 0
+	}
+}
+
+// messageEnded reports whether the filter read every payload byte of the
+// last frame of the message.
+func (f *frameFilter) messageEnded() bool {
+	return f.inMessage && f.left == 0 && f.header.fin
+}
+
+// readPayload reads payload bytes of the current message into p. It decides
+// the form of the message at its first byte after white space. A message
+// that starts with { is plain JSON. Under the base64 subprotocol, every other
+// message is base64 text. A message that does not decode ends the
+// stream, because the position in the stream is then lost.
+func (f *frameFilter) readPayload(p []byte) (int, error) {
+	if !f.decided {
+		c, err := f.readByte()
+		if err != nil {
+			return 0, err
+		}
+		if isJSONSpace(c) {
+			p[0] = c
+			return 1, nil
+		}
+		f.decided = true
+		f.form.encoded = f.base64 && c != '{'
+		f.forms = append(f.forms, formAt{offset: f.decoded, form: f.form})
+		if !f.form.encoded {
+			p[0] = c
+			return 1, nil
+		}
+		f.pending = append(f.pending, c)
+		return 0, nil
+	}
+	if !f.form.encoded {
+		n := int(min(uint64(len(p)), f.left))
+		if err := f.readMasked(p[:n]); err != nil {
+			return 0, err
+		}
+		return n, nil
+	}
+	// Each four bytes of base64 text decode to three bytes, so the text of
+	// the pending bytes and of the new bytes decodes into p.
+	raw := make([]byte, min(f.left, uint64(max(len(p)/3*4-len(f.pending), 0))))
+	if err := f.readMasked(raw); err != nil {
+		return 0, err
+	}
+	f.pending = append(f.pending, raw...)
+	whole := len(f.pending) / 4 * 4
+	if f.messageEnded() {
+		whole = len(f.pending)
+	}
+	n, err := base64.StdEncoding.Decode(p, f.pending[:whole])
+	if err != nil {
+		return 0, fmt.Errorf("decode a websocket message that is neither JSON nor base64: %w", err)
+	}
+	f.pending = append(f.pending[:0], f.pending[whole:]...)
+	return n, nil
+}
+
+// readByte reads one payload byte of the current frame.
+func (f *frameFilter) readByte() (byte, error) {
+	var one [1]byte
+	if err := f.readMasked(one[:]); err != nil {
+		return 0, err
+	}
+	return one[0], nil
+}
+
+// readMasked reads len(p) payload bytes of the current frame. It removes
+// their mask. A server sends no masked frame, so the mask is a tolerance
+// only.
+func (f *frameFilter) readMasked(p []byte) error {
+	if _, err := io.ReadFull(f.src, p); err != nil {
+		return err
+	}
+	if f.header.masked {
+		for i := range p {
+			p[i] ^= f.header.mask[(f.maskAt+uint64(i))%4]
+		}
+	}
+	f.maskAt += uint64(len(p))
+	f.left -= uint64(len(p))
+	return nil
 }
 
 // forwardControl passes a close, a ping, or a pong frame to the caller at
@@ -291,108 +487,11 @@ func (f *frameFilter) forwardControl(header frameHeader) error {
 	return f.write(append(header.raw, payload...))
 }
 
-// readData buffers one text, binary, or continuation frame. It reads the
-// message once the frame has the FIN bit.
-func (f *frameFilter) readData(header frameHeader) error {
-	switch header.opcode {
-	case opcodeText, opcodeBinary:
-		f.messageOpcode = header.opcode
-	case opcodeContinuation:
-	default:
-		return fmt.Errorf("websocket frame has the reserved opcode %#x", header.opcode)
-	}
-	if uint64(len(f.message))+header.length > maxBuffer {
-		return fmt.Errorf("websocket message is above the limit of %d bytes", maxBuffer)
-	}
-	payload := make([]byte, header.length)
-	if _, err := io.ReadFull(f.src, payload); err != nil {
-		return err
-	}
-	f.message = append(f.message, unmask(payload, header)...)
-	if !header.fin {
-		return nil
-	}
-	message, opcode := f.message, f.messageOpcode
-	f.message, f.messageOpcode = nil, opcodeContinuation
-	if opcode == opcodeContinuation {
-		return errors.New("websocket message starts with a continuation frame")
-	}
-	return f.consume(opcode, message)
-}
-
-// consume decodes one complete message, appends its bytes to the stream
-// buffer, and writes every complete event that the buffer now holds. A
-// message that starts with { is plain JSON. Under the base64 subprotocol,
-// every other message is base64 text. A message that does not decode ends
-// the stream, because the position in the stream is then lost.
-func (f *frameFilter) consume(opcode byte, message []byte) error {
-	chunk := message
-	encoded := f.base64 && !startsWithObject(message)
-	if encoded {
-		decoded, err := base64.StdEncoding.AppendDecode(nil, message)
-		if err != nil {
-			return fmt.Errorf("decode a websocket message that is neither JSON nor base64: %w", err)
-		}
-		chunk = decoded
-	}
-	f.opcode, f.encoded = opcode, encoded
-	if len(f.buffer)+len(chunk) > maxBuffer {
-		return fmt.Errorf("websocket watch stream buffered more than %d bytes without a complete event", maxBuffer)
-	}
-	f.buffer = append(f.buffer, chunk...)
-	return f.drain()
-}
-
 // startsWithObject reports whether the first byte of message after JSON white
 // space is {. No base64 text has that byte.
 func startsWithObject(message []byte) bool {
 	trimmed := bytes.TrimLeft(message, " \t\r\n")
 	return len(trimmed) > 0 && trimmed[0] == '{'
-}
-
-// drain takes every complete JSON value from the stream buffer, and keeps the
-// bytes that the decoder does not consume. Those bytes are the head of the
-// next event, and the next message completes them. A value that is not JSON
-// ends the stream, as it does on the chunked path.
-func (f *frameFilter) drain() error {
-	decoder := json.NewDecoder(bytes.NewReader(f.buffer))
-	var consumed int64
-	for {
-		var raw json.RawMessage
-		if err := decoder.Decode(&raw); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				break
-			}
-			return fmt.Errorf("decode a websocket watch event: %w", err)
-		}
-		consumed = decoder.InputOffset()
-		if err := f.emit(raw); err != nil {
-			return err
-		}
-	}
-	if consumed > 0 {
-		f.buffer = append(f.buffer[:0], f.buffer[consumed:]...)
-	}
-	return nil
-}
-
-// emit applies the event filter of filterEvent to one event, and writes the
-// event when it passes, in the form of the last message.
-func (f *frameFilter) emit(raw json.RawMessage) error {
-	if event, pass := filterEvent(raw, f.allow); !pass {
-		f.metrics.eventDropped(f.ctx, f.cluster)
-		f.logger.DebugContext(f.ctx, "dropped a watch event",
-			"kind", event.Object.Kind, "namespace", event.Object.Metadata.Name)
-		return nil
-	}
-
-	line := make([]byte, 0, len(raw)+1)
-	line = append(line, raw...)
-	line = append(line, '\n')
-	if f.encoded {
-		line = []byte(base64.StdEncoding.EncodeToString(line))
-	}
-	return f.write(dataFrame(f.opcode, line))
 }
 
 // dataFrame returns one final unmasked frame with opcode and payload. A
