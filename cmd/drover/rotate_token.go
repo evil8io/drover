@@ -57,7 +57,7 @@ func runRotateToken(args []string) int {
 	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.logLevel})))
-	setMemoryLimit(logger)
+	setMemoryLimit(logger, rotateTokenMemoryPercent)
 	if cfg.rancherInsecureSkipVerify {
 		logger.Warn("the certificate of Rancher is not verified")
 	}

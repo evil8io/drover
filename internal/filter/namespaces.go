@@ -106,7 +106,11 @@ func (s *Service) roundTripNamespaces(req *http.Request, cluster string) (*http.
 		privileged.URL.RawQuery = query.Encode()
 	}
 
-	filtered, err := s.base.RoundTrip(privileged)
+	transport := s.base
+	if watch {
+		transport = s.watchBase
+	}
+	filtered, err := transport.RoundTrip(privileged)
 	if err != nil {
 		return nil, s.listError(req, start, result, err)
 	}
@@ -514,7 +518,7 @@ func (s *Service) swapNamespaceWatch(ctx context.Context, w *namespaceWatch, sel
 		want = http.StatusSwitchingProtocols
 		out.Header.Set("Sec-WebSocket-Key", websocketKey())
 	}
-	resp, err := s.base.RoundTrip(out)
+	resp, err := s.watchBase.RoundTrip(out)
 	if err != nil {
 		return err
 	}

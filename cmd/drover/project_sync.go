@@ -56,7 +56,7 @@ func runProjectSync(args []string) int {
 	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.logLevel})))
-	setMemoryLimit(logger)
+	setMemoryLimit(logger, projectSyncMemoryPercent)
 	if cfg.insecureSkipVerify {
 		logger.Warn("the certificate of Rancher is not verified")
 	}

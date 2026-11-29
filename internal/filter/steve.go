@@ -40,7 +40,7 @@ const (
 	// maxParallelFetches is the count of allowed-set fetches of all callers
 	// that run at the same time. With maxSteveBody, it bounds the memory of
 	// the fetches.
-	maxParallelFetches = 8
+	maxParallelFetches = 4
 	// maxParallelFetchesPerCaller is the part of maxParallelFetches that the
 	// fetches of one caller take at the same time.
 	maxParallelFetchesPerCaller = 2

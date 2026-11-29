@@ -132,8 +132,8 @@ type Service struct {
 	logger    *slog.Logger
 	now       func() time.Time
 	base      http.RoundTripper
-	// watchBase is the transport of the upstream watches of merged watches.
-	// Its sockets have a small receive buffer.
+	// watchBase is the transport of the upstream watches of merged watches
+	// and of namespace watches. Its sockets have a small receive buffer.
 	watchBase http.RoundTripper
 	cache     *cache
 	limiter   *limiter

@@ -58,7 +58,7 @@ func runAPIFilter(args []string) int {
 	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.logLevel})))
-	setMemoryLimit(logger)
+	setMemoryLimit(logger, apiFilterMemoryPercent)
 	if !tokenFileReady(cfg.tokenFile) {
 		logger.Warn("the token file is not available yet", "path", cfg.tokenFile)
 	}

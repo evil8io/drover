@@ -48,8 +48,16 @@ func TestSoftMemoryLimit(t *testing.T) {
 		t.Fatalf("write the file: %v", err)
 	}
 	noEnvironment := func(string) string { return "" }
-	if got, ok := softMemoryLimit(path, noEnvironment); !ok || got != 241591905 {
-		t.Errorf("softMemoryLimit = %d, %v, want 241591905, true", got, ok)
+	for _, test := range []struct {
+		percent int64
+		want    int64
+	}{
+		{apiFilterMemoryPercent, 161061240},
+		{projectSyncMemoryPercent, 241591860},
+	} {
+		if got, ok := softMemoryLimit(path, test.percent, noEnvironment); !ok || got != test.want {
+			t.Errorf("softMemoryLimit at %d percent = %d, %v, want %d, true", test.percent, got, ok, test.want)
+		}
 	}
 	withGoMemLimit := func(name string) string {
 		if name == "GOMEMLIMIT" {
@@ -57,7 +65,7 @@ func TestSoftMemoryLimit(t *testing.T) {
 		}
 		return ""
 	}
-	if got, ok := softMemoryLimit(path, withGoMemLimit); ok {
+	if got, ok := softMemoryLimit(path, apiFilterMemoryPercent, withGoMemLimit); ok {
 		t.Errorf("softMemoryLimit = %d, true with GOMEMLIMIT set, want false", got)
 	}
 }

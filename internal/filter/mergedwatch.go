@@ -36,9 +36,10 @@ const (
 	defaultFanoutMaxWatchConnectionsPerCaller = 256
 
 	// watchReceiveBuffer is the receive buffer of the socket of one upstream
-	// watch of a merge. Linux doubles the value for its own accounting. An
-	// upstream watch that waits for an event slot leaves the rest of its
-	// event in that buffer, so a small buffer bounds that memory.
+	// watch of a merge or of a namespace watch. Linux doubles the value for
+	// its own accounting. An upstream watch that waits for an event slot
+	// leaves the rest of its event in that buffer, so a small buffer bounds
+	// that memory.
 	watchReceiveBuffer = 16 << 10
 
 	// watchConnsRetryAfter is the Retry-After of a merged watch above a
@@ -88,8 +89,8 @@ const (
 	// merges in memory, for the service and for one caller. Each event slot
 	// holds at most two copies of one event of maxMergedEventSize, and the
 	// spare bytes of its last read block.
-	mergedEventSlots          = 16
-	mergedEventSlotsPerCaller = 4
+	mergedEventSlots          = 8
+	mergedEventSlotsPerCaller = 2
 
 	// eventReadBuffer is the read buffer of one upstream watch of a merge.
 	// It stays small, because each upstream watch of each merge holds one.
