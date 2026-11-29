@@ -132,6 +132,12 @@ func newInflightSlots(global, perCaller int) *inflightSlots {
 // acquire takes a slot of caller, then a global slot, both against
 // ctx.Done(). It reports whether it got both slots.
 func (s *inflightSlots) acquire(ctx context.Context, caller string) bool {
+	return s.acquireWaiting(ctx, caller, 0, nil)
+}
+
+// acquireWaiting is acquire. While it waits for a global slot, it calls
+// waiting at once and then once per period, when waiting is not nil.
+func (s *inflightSlots) acquireWaiting(ctx context.Context, caller string, period time.Duration, waiting func()) bool {
 	entry := s.join(caller)
 	select {
 	case entry.slots <- struct{}{}:
@@ -142,10 +148,26 @@ func (s *inflightSlots) acquire(ctx context.Context, caller string) bool {
 	select {
 	case s.global <- struct{}{}:
 		return true
-	case <-ctx.Done():
-		<-entry.slots
-		s.leave(caller)
-		return false
+	default:
+	}
+	var tick <-chan time.Time
+	if waiting != nil {
+		ticker := time.NewTicker(period)
+		defer ticker.Stop()
+		tick = ticker.C
+		waiting()
+	}
+	for {
+		select {
+		case s.global <- struct{}{}:
+			return true
+		case <-ctx.Done():
+			<-entry.slots
+			s.leave(caller)
+			return false
+		case <-tick:
+			waiting()
+		}
 	}
 }
 

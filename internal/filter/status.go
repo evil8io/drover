@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 )
 
 const (
@@ -25,7 +26,14 @@ type statusBody struct {
 	Status     string         `json:"status"`
 	Message    string         `json:"message"`
 	Reason     string         `json:"reason"`
+	Details    *statusDetails `json:"details,omitempty"`
 	Code       int            `json:"code"`
+}
+
+// statusDetails is the part of the details of a Status that the filter
+// writes.
+type statusDetails struct {
+	RetryAfterSeconds int `json:"retryAfterSeconds,omitempty"`
 }
 
 func statusJSON(code int, reason, message string) []byte {
@@ -57,6 +65,27 @@ func statusResponse(req *http.Request, code int, reason, message string) *http.R
 		ContentLength: int64(len(body)),
 		Request:       req,
 	}
+}
+
+// retryResponse returns a 429 Status that asks the client to send the same
+// request again after retryAfter, in the Retry-After header and in the
+// details of the Status.
+func retryResponse(req *http.Request, message string, retryAfter time.Duration) *http.Response {
+	seconds := int(retryAfter / time.Second)
+	body, _ := json.Marshal(statusBody{
+		Kind:       "Status",
+		APIVersion: "v1",
+		Metadata:   map[string]any{},
+		Status:     "Failure",
+		Message:    message,
+		Reason:     reasonThrottled,
+		Details:    &statusDetails{RetryAfterSeconds: seconds},
+		Code:       http.StatusTooManyRequests,
+	})
+	resp := statusResponse(req, http.StatusTooManyRequests, reasonThrottled, message)
+	setResponseBody(resp, body)
+	resp.Header.Set("Retry-After", strconv.Itoa(seconds))
+	return resp
 }
 
 func writeStatus(w http.ResponseWriter, code int, reason, message string) {

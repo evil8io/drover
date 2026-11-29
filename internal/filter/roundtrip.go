@@ -46,7 +46,42 @@ var (
 	groupCollectionPath = regexp.MustCompile(`^/k8s/clusters/([^/]+)/apis/([^/]+)/([^/]+)/([^/]+)/?$`)
 )
 
+// RoundTrip answers one request of the reverse proxy. A websocket answer gets
+// a body that closes the connection of the client after the upstream ends the
+// stream, also when the service passes the stream through unchanged. At that
+// end, the reverse proxy half-closes the connection, and it then waits until
+// the client closes it.
 func (s *Service) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := s.roundTrip(req)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		return resp, err
+	}
+	if client := clientConnOf(req.Context()); client != nil {
+		if body, ok := resp.Body.(io.ReadWriteCloser); ok {
+			resp.Body = &endedUpgrade{ReadWriteCloser: body, client: client}
+		}
+	}
+	return resp, nil
+}
+
+// endedUpgrade is the body of a websocket answer. The end of its read side
+// is the end of the stream from the upstream, so it closes the connection of
+// the client after the wait of clientConn. A stream whose upstream is still
+// open, for example an exec, does not get that end.
+type endedUpgrade struct {
+	io.ReadWriteCloser
+	client *clientConn
+}
+
+func (u *endedUpgrade) Read(p []byte) (int, error) {
+	n, err := u.ReadWriteCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		u.client.closeAfterEnd()
+	}
+	return n, err
+}
+
+func (s *Service) roundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method == http.MethodGet {
 		if m := namespacesPath.FindStringSubmatch(req.URL.Path); m != nil {
 			return s.roundTripNamespaces(req, m[1])

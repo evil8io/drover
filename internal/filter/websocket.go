@@ -15,6 +15,8 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -111,23 +113,24 @@ func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(nam
 	subprotocol := resp.Header.Get("Sec-WebSocket-Protocol")
 	extensions := resp.Header.Get(extensionsHeader)
 	logger.DebugContext(ctx, "opened an upgraded namespace watch",
-		"cluster", cluster, "subprotocol", subprotocol, "extensions", extensions)
+		"cluster", cluster, "base64", subprotocol == base64Subprotocol)
 
 	reader, writer := io.Pipe()
-	registry.add(writer, true, slot)
-	metrics.watchOpened(ctx)
 	relay := &watchRelay{writer: writer, upgraded: newUpstreamHolder(upstream)}
+	registry.add(writer, true, slot, &relay.mu, relay.upgraded.finish)
+	metrics.watchOpened(ctx)
 	resp.Body = &upgradedWatch{PipeReader: reader, upstream: relay.upgraded}
 
 	end := func() {
 		registry.remove(writer)
 		metrics.watchClosed(ctx)
 		relay.upgraded.finish()
+		clientConnOf(ctx).closeAfterEnd()
 	}
 
 	if extensions != "" {
 		logger.ErrorContext(ctx, "ended an upgraded namespace watch, because the answer names a websocket extension",
-			"cluster", cluster, "extensions", extensions)
+			"cluster", cluster, "extension", extensionName(extensions))
 		metrics.watchRejected(ctx, cluster)
 		go func() {
 			defer end()
@@ -171,6 +174,22 @@ func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(nam
 	}()
 
 	return relay, nil
+}
+
+// deflateExtension is the websocket extension of RFC 7692.
+const deflateExtension = "permessage-deflate"
+
+// extensionName returns the name of the first websocket extension of value
+// for a log line: permessage-deflate, or other for every other extension. The
+// value is text of the upstream, and a log line gets a name of a fixed set
+// only.
+func extensionName(value string) string {
+	name, _, _ := strings.Cut(value, ",")
+	name, _, _ = strings.Cut(name, ";")
+	if strings.EqualFold(strings.TrimSpace(name), deflateExtension) {
+		return deflateExtension
+	}
+	return "other"
 }
 
 // websocketKey returns a new Sec-WebSocket-Key value, the base64 text of 16
@@ -379,18 +398,24 @@ func (f *frameFilter) emit(raw json.RawMessage) error {
 // dataFrame returns one final unmasked frame with opcode and payload. A
 // server-to-client frame has no mask.
 func dataFrame(opcode byte, payload []byte) []byte {
+	return append(dataFrameHeader(opcode, len(payload)), payload...)
+}
+
+// dataFrameHeader returns the header of one final unmasked frame with opcode
+// and a payload of length bytes.
+func dataFrameHeader(opcode byte, length int) []byte {
 	frame := []byte{0x80 | opcode}
 	switch {
-	case len(payload) < 126:
-		frame = append(frame, byte(len(payload)))
-	case len(payload) <= math.MaxUint16:
+	case length < 126:
+		frame = append(frame, byte(length))
+	case length <= math.MaxUint16:
 		frame = append(frame, 126)
-		frame = binary.BigEndian.AppendUint16(frame, uint16(len(payload)))
+		frame = binary.BigEndian.AppendUint16(frame, uint16(length))
 	default:
 		frame = append(frame, 127)
-		frame = binary.BigEndian.AppendUint64(frame, uint64(len(payload)))
+		frame = binary.BigEndian.AppendUint64(frame, uint64(length))
 	}
-	return append(frame, payload...)
+	return frame
 }
 
 func (f *frameFilter) write(p []byte) error {
@@ -471,4 +496,122 @@ func unmask(payload []byte, header frameHeader) []byte {
 		out[i] = payload[i] ^ header.mask[i%4]
 	}
 	return out
+}
+
+// clientConnKey is the context key of the clientConn of a request.
+type clientConnKey struct{}
+
+// clientConn is the response writer of a watch request. It contains the
+// connection that the reverse proxy takes over for a protocol switch, so the
+// service can close that connection after the end of the stream. At that end,
+// the reverse proxy half-closes the connection, and it then waits until the
+// client closes it. The registry frees the watch slot at the end, so a client
+// that keeps the connection open would hold a connection and its goroutines
+// outside the watch limits.
+//
+// A chunked stream of a client that does not read has the same problem: the
+// reverse proxy waits in a write to the connection after the end of the
+// stream, and the send buffer of the connection stays in the memory of the
+// service. A write deadline then ends that write, and the server closes the
+// connection.
+type clientConn struct {
+	http.ResponseWriter
+	wait time.Duration
+
+	mu    sync.Mutex
+	conn  net.Conn
+	ended bool
+	// done is true once the handler of the request returned. The response
+	// writer is not valid after that.
+	done bool
+}
+
+// withClientConn returns the request and the response writer that the
+// reverse proxy gets for r. A watch request and a websocket upgrade request
+// get a clientConn in both.
+func withClientConn(w http.ResponseWriter, r *http.Request, wait time.Duration) (http.ResponseWriter, *http.Request) {
+	if !isWebsocketUpgrade(r.Header) && !watchRequested(r.URL.Query()) {
+		return w, r
+	}
+	client := &clientConn{ResponseWriter: w, wait: wait}
+	return client, r.WithContext(context.WithValue(r.Context(), clientConnKey{}, client))
+}
+
+// clientConnOf returns the clientConn of the request of ctx, or nil.
+func clientConnOf(ctx context.Context) *clientConn {
+	client, _ := ctx.Value(clientConnKey{}).(*clientConn)
+	return client
+}
+
+// Hijack takes over the connection for the reverse proxy. When the stream
+// ended already, it closes the connection after the wait.
+func (c *clientConn) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(c.ResponseWriter).Hijack()
+	if err != nil {
+		return conn, rw, err
+	}
+	c.mu.Lock()
+	c.conn = conn
+	ended := c.ended
+	c.mu.Unlock()
+	if ended {
+		c.closeLater(conn)
+	}
+	return conn, rw, nil
+}
+
+// Unwrap gives http.ResponseController the response writer below.
+func (c *clientConn) Unwrap() http.ResponseWriter {
+	return c.ResponseWriter
+}
+
+// handlerDone marks the end of the handler of the request. A nil clientConn
+// changes nothing.
+func (c *clientConn) handlerDone() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.done = true
+}
+
+// closeAfterEnd closes the connection of the client after the wait, once the
+// stream ended. The client gets that time to read the close frame and to
+// close the connection itself. A chunked stream whose handler still writes
+// after the wait gets a write deadline instead. A nil clientConn changes
+// nothing.
+func (c *clientConn) closeAfterEnd() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.ended {
+		c.mu.Unlock()
+		return
+	}
+	c.ended = true
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		c.closeLater(conn)
+		return
+	}
+	time.AfterFunc(c.wait, c.abortWrite)
+}
+
+func (c *clientConn) closeLater(conn net.Conn) {
+	time.AfterFunc(c.wait, func() { _ = conn.Close() })
+}
+
+// abortWrite ends a write of the handler that still waits for the client.
+// It holds the lock, so the handler cannot return between the check and the
+// deadline. The connection of a protocol switch closes in closeLater instead.
+func (c *clientConn) abortWrite() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done || c.conn != nil {
+		return
+	}
+	_ = http.NewResponseController(c.ResponseWriter).SetWriteDeadline(time.Now())
 }

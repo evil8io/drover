@@ -87,6 +87,14 @@ type Config struct {
 	// above which a new watch of that caller answers 503. A caller is one
 	// credential that Rancher reads. Zero selects 100.
 	MaxWatchesPerCaller int
+	// FanoutMaxWatchConnections is the count of upstream watch connections of
+	// all merged watches above which a new merged watch answers 429. Zero
+	// selects 1024.
+	FanoutMaxWatchConnections int
+	// FanoutMaxWatchConnectionsPerCaller is the part of
+	// FanoutMaxWatchConnections that the merged watches of one caller hold.
+	// Zero selects 256.
+	FanoutMaxWatchConnectionsPerCaller int
 	// Logger gets one line for each intercepted request. Nil selects slog.Default.
 	Logger *slog.Logger
 	// MeterProvider creates the meter of the filter metrics. Nil selects
@@ -97,6 +105,23 @@ type Config struct {
 	TracerProvider trace.TracerProvider
 	// Now gives the time to the cache. Nil selects time.Now.
 	Now func() time.Time
+
+	// staleAfter replaces the default bound on the age of the allowed set of
+	// a merged watch, for a test.
+	staleAfter time.Duration
+	// writeTimeout replaces mergedWriteTimeout, for a test.
+	writeTimeout time.Duration
+	// closeWait replaces closeFrameWait as the time after the end of a
+	// websocket stream before the service closes the connection, for a test.
+	closeWait time.Duration
+	// eventSlots, eventSlotsPerCaller, and maxEventSize replace
+	// mergedEventSlots, mergedEventSlotsPerCaller, and maxMergedEventSize,
+	// for a test.
+	eventSlots          int
+	eventSlotsPerCaller int
+	maxEventSize        int
+	// contendedWriteTimeout replaces contendedMergedWriteTimeout, for a test.
+	contendedWriteTimeout time.Duration
 }
 
 // Service proxies a Rancher server. It implements http.Handler.
@@ -106,6 +131,9 @@ type Service struct {
 	logger    *slog.Logger
 	now       func() time.Time
 	base      http.RoundTripper
+	// watchBase is the transport of the upstream watches of merged watches.
+	// Its sockets have a small receive buffer.
+	watchBase http.RoundTripper
 	cache     *cache
 	limiter   *limiter
 	callers   *callerLimiters
@@ -118,6 +146,20 @@ type Service struct {
 	fanoutConcurrency        int
 	inflight                 *inflightSlots
 	fanoutMaxWatchNamespaces int
+	watchConns               *watchConns
+	// staleAfter is the time after a successful re-read of the allowed set
+	// from which a failed re-read ends a merged watch.
+	staleAfter         time.Duration
+	mergedWriteTimeout time.Duration
+	closeWait          time.Duration
+	// eventSlots bounds the events of all merged watches in memory, and
+	// maxEventSize bounds one such event. eventWrites has the event writes in
+	// progress, which a merge that waits for an event slot of the service
+	// ends after contendedWriteTimeout.
+	eventSlots            *inflightSlots
+	maxEventSize          int
+	eventWrites           *eventWrites
+	contendedWriteTimeout time.Duration
 
 	draining atomic.Bool
 	watches  *watchRegistry
@@ -153,6 +195,13 @@ func New(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The dialer has the timeouts of the dialer of rancherclient.Transport.
+	watchBase := base.Clone()
+	watchBase.DialContext = (&net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   setReceiveBuffer(watchReceiveBuffer),
+	}).DialContext
 
 	logger := cfg.Logger
 	if logger == nil {
@@ -208,6 +257,42 @@ func New(cfg Config) (*Service, error) {
 	if fanoutMaxWatchNamespaces <= 0 {
 		fanoutMaxWatchNamespaces = defaultFanoutMaxWatchNamespaces
 	}
+	staleAfter := cfg.staleAfter
+	if staleAfter <= 0 {
+		staleAfter = 2 * ttl
+	}
+	writeTimeout := cfg.writeTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = mergedWriteTimeout
+	}
+	closeWait := cfg.closeWait
+	if closeWait <= 0 {
+		closeWait = closeFrameWait
+	}
+	eventSlots := cfg.eventSlots
+	if eventSlots <= 0 {
+		eventSlots = mergedEventSlots
+	}
+	eventSlotsPerCaller := cfg.eventSlotsPerCaller
+	if eventSlotsPerCaller <= 0 {
+		eventSlotsPerCaller = mergedEventSlotsPerCaller
+	}
+	maxEventSize := cfg.maxEventSize
+	if maxEventSize <= 0 {
+		maxEventSize = maxMergedEventSize
+	}
+	contendedWriteTimeout := cfg.contendedWriteTimeout
+	if contendedWriteTimeout <= 0 {
+		contendedWriteTimeout = contendedMergedWriteTimeout
+	}
+	maxWatchConns := cfg.FanoutMaxWatchConnections
+	if maxWatchConns <= 0 {
+		maxWatchConns = defaultFanoutMaxWatchConnections
+	}
+	maxWatchConnsPerCaller := cfg.FanoutMaxWatchConnectionsPerCaller
+	if maxWatchConnsPerCaller <= 0 {
+		maxWatchConnsPerCaller = defaultFanoutMaxWatchConnectionsPerCaller
+	}
 	meterProvider := cfg.MeterProvider
 	if meterProvider == nil {
 		meterProvider = otel.GetMeterProvider()
@@ -226,23 +311,28 @@ func New(cfg Config) (*Service, error) {
 		tokenFile: cfg.TokenFile,
 		logger:    logger,
 		now:       now,
-		base: upstreamTransport{next: otelhttp.NewTransport(base,
-			otelhttp.WithMeterProvider(meterProvider),
-			otelhttp.WithTracerProvider(tracerProvider),
-			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return spanName(r) }),
-		)},
-		cache:    newCache(ttl, maxCacheEntries, now),
-		limiter:  newLimiter(fetchRate, fetchBurst, now),
-		callers:  newCallerLimiters(fetchRatePerCaller, fetchBurstPerCaller, maxCacheEntries, now),
-		metrics:  m,
-		watches:  newWatchRegistry(maxWatches, maxWatchesPerCaller),
-		clusters: newClusterSet(),
+		base:      wrapUpstream(base, meterProvider, tracerProvider),
+		watchBase: wrapUpstream(watchBase, meterProvider, tracerProvider),
+		cache:     newCache(ttl, maxCacheEntries, now),
+		limiter:   newLimiter(fetchRate, fetchBurst, now),
+		callers:   newCallerLimiters(fetchRatePerCaller, fetchBurstPerCaller, maxCacheEntries, now),
+		metrics:   m,
+		watches:   newWatchRegistry(maxWatches, maxWatchesPerCaller),
+		clusters:  newClusterSet(),
 
 		fanoutEnabled:            cfg.Fanout,
 		fanoutMaxNamespaces:      fanoutMaxNamespaces,
 		fanoutConcurrency:        fanoutConcurrency,
 		inflight:                 newInflightSlots(fanoutMaxInflight, fanoutMaxInflightPerCaller),
 		fanoutMaxWatchNamespaces: fanoutMaxWatchNamespaces,
+		watchConns:               newWatchConns(maxWatchConns, maxWatchConnsPerCaller),
+		staleAfter:               staleAfter,
+		mergedWriteTimeout:       writeTimeout,
+		closeWait:                closeWait,
+		eventSlots:               newInflightSlots(eventSlots, eventSlotsPerCaller),
+		maxEventSize:             maxEventSize,
+		eventWrites:              newEventWrites(),
+		contendedWriteTimeout:    contendedWriteTimeout,
 	}
 	svc.proxy = &httputil.ReverseProxy{
 		Rewrite:       svc.rewrite,
@@ -263,6 +353,16 @@ func New(cfg Config) (*Service, error) {
 	)
 
 	return svc, nil
+}
+
+// wrapUpstream wraps a transport to the upstream with the spans and the
+// client metrics of otelhttp, and it marks each error as an upstreamError.
+func wrapUpstream(next http.RoundTripper, meterProvider metric.MeterProvider, tracerProvider trace.TracerProvider) http.RoundTripper {
+	return upstreamTransport{next: otelhttp.NewTransport(next,
+		otelhttp.WithMeterProvider(meterProvider),
+		otelhttp.WithTracerProvider(tracerProvider),
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return spanName(r) }),
+	)}
 }
 
 // ServeHTTP answers GET /healthz and GET /readyz itself, and proxies every
@@ -297,6 +397,8 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 		_ = controller.SetReadDeadline(time.Now().Add(bodyReadTimeout))
 		defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
 	}
+	w, r = withClientConn(w, r, s.closeWait)
+	defer clientConnOf(r.Context()).handlerDone()
 	s.proxy.ServeHTTP(w, r)
 }
 

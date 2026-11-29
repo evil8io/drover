@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -26,7 +28,13 @@ const (
 // the frames of the client on it.
 func dialMergedWatch(t *testing.T, h *harness, target, offer string) (*http.Response, *bufio.Reader, net.Conn) {
 	t.Helper()
-	conn, err := net.Dial("tcp", strings.TrimPrefix(h.proxy.URL, "http://"))
+	return dialMergedWatchAt(t, h, h.proxy.URL, target, offer)
+}
+
+// dialMergedWatchAt is dialMergedWatch through the server at serverURL.
+func dialMergedWatchAt(t *testing.T, h *harness, serverURL, target, offer string) (*http.Response, *bufio.Reader, net.Conn) {
+	t.Helper()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(serverURL, "http://"))
 	if err != nil {
 		t.Fatalf("dial the proxy: %v", err)
 	}
@@ -239,6 +247,323 @@ func TestMergedWatchUpgradeAnswersPingWithPong(t *testing.T) {
 	frame := nextFrame(t, reader)
 	if frame.opcode != opcodePong || string(frame.payload) != "keepalive" {
 		t.Errorf("frame = %+v, want the pong frame with the payload of the ping", frame)
+	}
+}
+
+// closingListener accepts the connections of a server, and it reports on
+// closed each time that the server closes one of them.
+type closingListener struct {
+	net.Listener
+	closed chan struct{}
+}
+
+func (l *closingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &closingConn{TCPConn: conn.(*net.TCPConn), closed: l.closed}, nil
+}
+
+// closingConn embeds *net.TCPConn, so the reverse proxy finds CloseWrite on
+// it, as it does on the connection of a real server.
+type closingConn struct {
+	*net.TCPConn
+	closed chan struct{}
+}
+
+func (c *closingConn) Close() error {
+	select {
+	case c.closed <- struct{}{}:
+	default:
+	}
+	return c.TCPConn.Close()
+}
+
+// closingServer serves h.svc, and returns its URL and the channel that gets a
+// value when the server closes a connection.
+func closingServer(t *testing.T, h *harness) (string, <-chan struct{}) {
+	t.Helper()
+	closed := make(chan struct{}, 16)
+	server := httptest.NewUnstartedServer(h.svc)
+	server.Listener = &closingListener{Listener: server.Listener, closed: closed}
+	server.Start()
+	t.Cleanup(server.Close)
+	return server.URL, closed
+}
+
+// wantConnectionClosed checks that the server closes the connection of the
+// client, while the client keeps it open.
+func wantConnectionClosed(t *testing.T, closed <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the service kept the connection of the client open after the end of the stream")
+	}
+}
+
+// TestMergedWatchUpgradeClosesTheConnectionAfterTheEnd checks that the
+// service closes the connection of a websocket client after the end of the
+// merged stream, also when the client does not close it. The reverse proxy
+// otherwise keeps the connection and its goroutines, and the watch slot of
+// the stream is free already.
+func TestMergedWatchUpgradeClosesTheConnectionAfterTheEnd(t *testing.T) {
+	t.Parallel()
+	end := make(chan struct{})
+	endOnce := sync.OnceFunc(func() { close(end) })
+	defer endOnce()
+
+	h := newHarnessOpt(t, collectionUpstream(
+		steveHandler("a"),
+		namespaceWatches(end, map[string][]string{"a": {podEvent("a")}}),
+	), withFanout, func(cfg *Config) { cfg.closeWait = 50 * time.Millisecond })
+	serverURL, closed := closingServer(t, h)
+
+	resp, reader, _ := dialMergedWatchAt(t, h, serverURL, podsPath+"?watch=true", binarySubprotocol)
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	if got := frameEvent(t, nextFrame(t, reader)); got != podEvent("a") {
+		t.Fatalf("event = %q, want %q", got, podEvent("a"))
+	}
+
+	endOnce()
+	if frame := nextFrame(t, reader); frame.opcode != opcodeClose {
+		t.Fatalf("frame = %+v, want the close frame", frame)
+	}
+	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("read after the close frame = %v, want io.EOF", err)
+	}
+	wantConnectionClosed(t, closed)
+}
+
+// TestWatchRegistryEndHoldsTheLockOfTheStream checks that the end of an
+// upgraded stream writes the close frame and closes the pipe under the lock
+// of the writers of the stream. A frame of a writer then cannot come between
+// the close frame and the end of the pipe.
+func TestWatchRegistryEndHoldsTheLockOfTheStream(t *testing.T) {
+	t.Parallel()
+	reader, writer := io.Pipe()
+	registry, slot := newTestRegistry(t)
+	var lock sync.Mutex
+	registry.add(writer, true, slot, &lock, nil)
+
+	lock.Lock()
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		registry.end(writer)
+	}()
+	frames := make(chan []byte, 1)
+	go func() {
+		frame := make([]byte, len(closeFrame))
+		n, _ := io.ReadFull(reader, frame)
+		frames <- frame[:n]
+	}()
+	select {
+	case frame := <-frames:
+		t.Fatalf("the end wrote %x while a writer held the lock of the stream", frame)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	lock.Unlock()
+	select {
+	case frame := <-frames:
+		if !bytes.Equal(frame, closeFrame) {
+			t.Errorf("frame = %x, want the close frame %x", frame, closeFrame)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the end did not write the close frame after the lock was free")
+	}
+	<-ended
+	if _, err := reader.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("read after the close frame = %v, want io.EOF", err)
+	}
+}
+
+// TestPassthroughWebsocketClosesTheConnectionAfterTheUpstreamEnds checks that
+// the service closes the connection of a websocket client after the end of a
+// stream that it passes through unchanged, when the upstream ends the stream.
+// A stream whose upstream stays open, for example an exec, keeps its
+// connection.
+func TestPassthroughWebsocketClosesTheConnectionAfterTheUpstreamEnds(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name         string
+		upstreamEnds bool
+	}{
+		{"upstream ends", true},
+		{"upstream stays open", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			defer close(release)
+
+			h := newHarnessOpt(t, func(w http.ResponseWriter, r *http.Request) {
+				conn, buffered, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Errorf("hijack: %v", err)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_, _ = buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+				_, _ = buffered.Write(wsFrame(true, opcodeText, []byte("hello")))
+				if test.upstreamEnds {
+					_, _ = buffered.Write(wsFrame(true, opcodeClose, []byte{0x03, 0xe8}))
+				}
+				_ = buffered.Flush()
+				if !test.upstreamEnds {
+					<-release
+				}
+			}, withFanout, func(cfg *Config) { cfg.closeWait = 50 * time.Millisecond })
+			serverURL, closed := closingServer(t, h)
+
+			resp, reader, _ := dialMergedWatchAt(t, h, serverURL, "/k8s/clusters/c-1/apis/apps/v1/namespaces/a/deployments?watch=true", binarySubprotocol)
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("status = %d, want 101", resp.StatusCode)
+			}
+			if frame := nextFrame(t, reader); string(frame.payload) != "hello" {
+				t.Fatalf("frame = %+v, want the frame of the upstream", frame)
+			}
+			if !test.upstreamEnds {
+				select {
+				case <-closed:
+					t.Error("the service closed the connection of a stream whose upstream is open")
+				case <-time.After(300 * time.Millisecond):
+				}
+				return
+			}
+			if frame := nextFrame(t, reader); frame.opcode != opcodeClose {
+				t.Fatalf("frame = %+v, want the close frame", frame)
+			}
+			if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+				t.Fatalf("read after the close frame = %v, want io.EOF", err)
+			}
+			wantConnectionClosed(t, closed)
+		})
+	}
+}
+
+// TestChunkedMergedWatchClosesTheConnectionOfAClientThatDoesNotRead checks
+// that the service closes the connection of a chunked merged watch after the
+// write limit ends the stream of a client that does not read. The reverse
+// proxy otherwise waits in its write to that connection, and the send buffer
+// of the connection stays in the memory of the service.
+func TestChunkedMergedWatchClosesTheConnectionOfAClientThatDoesNotRead(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+
+	large := sizedEvent("a", 1, 2<<20) + "\n"
+	h := newHarnessOpt(t, collectionUpstream(
+		steveHandler("a"),
+		namespaceWatches(release, map[string][]string{"a": {large, large, large, large}}),
+	), withFanout, func(cfg *Config) {
+		cfg.writeTimeout = 100 * time.Millisecond
+		cfg.closeWait = 50 * time.Millisecond
+	})
+	serverURL, closed := closingServer(t, h)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(serverURL, "http://"))
+	if err != nil {
+		t.Fatalf("dial the service: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := h.request(t, http.MethodGet, podsPath+"?watch=true", nil, callerHeader()).Write(conn); err != nil {
+		t.Fatalf("write the request: %v", err)
+	}
+	wantLog(t, h, "ended a merged watch, because its client did not read an event in time")
+	wantConnectionClosed(t, closed)
+}
+
+// largestRead is the frames of a client, and the largest buffer that a read
+// of them gets.
+type largestRead struct {
+	frames io.Reader
+	most   int
+}
+
+func (l *largestRead) Read(p []byte) (int, error) {
+	l.most = max(l.most, len(p))
+	return l.frames.Read(p)
+}
+
+func (l *largestRead) Close() error { return nil }
+
+// newFrameMerge returns an upgraded merge that is not registered, and a
+// reader of the frames that the merge writes to its client.
+func newFrameMerge(t *testing.T) (*watchMerge, *bufio.Reader) {
+	t.Helper()
+	h := newHarnessOpt(t, namespaceListHandler, withFanout)
+	reader, writer := io.Pipe()
+	t.Cleanup(func() { _ = reader.Close() })
+	merge := &watchMerge{svc: h.svc, cluster: "c-1", resource: "pods", writer: writer, upgraded: true, stop: make(chan struct{})}
+	return merge, bufio.NewReader(reader)
+}
+
+// TestMergedWatchUpgradeDiscardsADataFrameOfTheClient checks that the merge
+// reads the payload of a data frame of the client in small parts, not into a
+// buffer of the length that the client gives, and that the stream goes on.
+func TestMergedWatchUpgradeDiscardsADataFrameOfTheClient(t *testing.T) {
+	t.Parallel()
+	merge, reader := newFrameMerge(t)
+	frames := &largestRead{frames: bytes.NewReader(append(
+		wsMaskedFrame(opcodeText, [4]byte{1, 2, 3, 4}, bytes.Repeat([]byte("x"), maxBuffer)),
+		wsMaskedFrame(opcodePing, [4]byte{5, 6, 7, 8}, []byte("keepalive"))...,
+	))}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		merge.readClientFrames(frames)
+	}()
+
+	frame := nextFrame(t, reader)
+	if frame.opcode != opcodePong || string(frame.payload) != "keepalive" {
+		t.Errorf("frame = %+v, want the pong frame after the data frame", frame)
+	}
+	<-done
+	if limit := 64 << 10; frames.most > limit {
+		t.Errorf("largest read of the client frames = %d bytes, want at most %d", frames.most, limit)
+	}
+}
+
+// TestMergedWatchUpgradeEndsOnAFrameLengthThatIsNotValid checks that the
+// merge ends the stream on a client frame with a 64-bit length that has the
+// top bit set. RFC 6455 does not permit such a length.
+func TestMergedWatchUpgradeEndsOnAFrameLengthThatIsNotValid(t *testing.T) {
+	t.Parallel()
+	merge, _ := newFrameMerge(t)
+	frame := []byte{0x80 | opcodeText, 0x80 | 127, 0x80, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4}
+
+	merge.readClientFrames(&largestRead{frames: bytes.NewReader(frame)})
+	select {
+	case <-merge.stop:
+	default:
+		t.Error("the stream stayed open after a client frame with a length that is not valid")
+	}
+}
+
+// TestMergedWatchUpgradeEndsOnALargeControlFrameOfTheClient checks that the
+// merge ends the stream on a control frame above the payload limit of RFC
+// 6455, before it reads the payload.
+func TestMergedWatchUpgradeEndsOnALargeControlFrameOfTheClient(t *testing.T) {
+	t.Parallel()
+	merge, _ := newFrameMerge(t)
+	frames := &largestRead{frames: bytes.NewReader(
+		wsMaskedFrame(opcodePing, [4]byte{5, 6, 7, 8}, bytes.Repeat([]byte("x"), maxBuffer)),
+	)}
+
+	merge.readClientFrames(frames)
+	select {
+	case <-merge.stop:
+	default:
+		t.Error("the stream stayed open after a control frame above the limit")
+	}
+	if limit := 64 << 10; frames.most > limit {
+		t.Errorf("largest read of the client frames = %d bytes, want at most %d", frames.most, limit)
 	}
 }
 

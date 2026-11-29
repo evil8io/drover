@@ -89,12 +89,16 @@ func filterEvent(raw json.RawMessage, allow func(name string, labels map[string]
 }
 
 // watchStream is one open watch stream. upgraded marks a stream of a
-// websocket connection, which needs a close frame before the pipe ends.
+// websocket connection, which needs a close frame before the pipe ends. lock,
+// when it is not nil, is the lock that the writers of the stream hold for one
+// whole frame.
 type watchStream struct {
 	upgraded bool
 	ended    bool
 	done     chan struct{}
 	slot     *watchSlot
+	lock     sync.Locker
+	onEnd    func()
 }
 
 // watchSlot is one reserved place in the watch limits. It counts from
@@ -186,11 +190,14 @@ func (r *watchRegistry) reservedCount() int {
 }
 
 // add registers the stream of w, and binds slot to it, so remove frees the
-// slot.
-func (r *watchRegistry) add(w *io.PipeWriter, upgraded bool, slot *watchSlot) {
+// slot. lock is the lock of the writers of an upgraded stream, or nil. end
+// calls onEnd, when it is not nil, after it closes w. onEnd ends the reads of
+// the upstream of the stream. A read of an idle upstream otherwise keeps the
+// stream, and its client connection, until the upstream sends again.
+func (r *watchRegistry) add(w *io.PipeWriter, upgraded bool, slot *watchSlot, lock sync.Locker, onEnd func()) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.streams[w] = &watchStream{upgraded: upgraded, done: make(chan struct{}), slot: slot}
+	r.streams[w] = &watchStream{upgraded: upgraded, done: make(chan struct{}), slot: slot, lock: lock, onEnd: onEnd}
 }
 
 func (r *watchRegistry) remove(w *io.PipeWriter) {
@@ -240,9 +247,23 @@ func (r *watchRegistry) end(w *io.PipeWriter) {
 	if !ok {
 		return
 	}
+	closeStream(w, stream)
+	if stream.onEnd != nil {
+		stream.onEnd()
+	}
+}
+
+// closeStream writes the close frame of an upgraded stream, and closes w.
+func closeStream(w *io.PipeWriter, stream *watchStream) {
 	if stream.upgraded {
+		// The timer starts before the wait for the lock, because a writer
+		// that holds the lock can wait for a client that reads nothing.
 		timer := time.AfterFunc(closeFrameWait, func() { _ = w.Close() })
 		defer timer.Stop()
+		if stream.lock != nil {
+			stream.lock.Lock()
+			defer stream.lock.Unlock()
+		}
 		_, _ = w.Write(closeFrame)
 	}
 	_ = w.Close()
@@ -281,6 +302,7 @@ type upstreamHolder[T io.ReadCloser] struct {
 	body       T
 	generation int
 	finished   bool
+	closed     bool
 }
 
 func newUpstreamHolder[T io.ReadCloser](body T) *upstreamHolder[T] {
@@ -325,13 +347,17 @@ func (h *upstreamHolder[T]) next(generation int) (T, int, bool) {
 	return h.body, h.generation, true
 }
 
-// finish marks the stream as ended, and closes the current body.
+// finish marks the stream as ended, and closes the current body once. Both
+// the end of the relay and the end of the stream in the registry call it.
 func (h *upstreamHolder[T]) finish() {
 	h.mu.Lock()
 	h.finished = true
-	body := h.body
+	body, closed := h.body, h.closed
+	h.closed = true
 	h.mu.Unlock()
-	_ = body.Close()
+	if !closed {
+		_ = body.Close()
+	}
 }
 
 // errStreamEnded marks a swap of the upstream that came after the end of the
@@ -404,15 +430,16 @@ func (r *watchRelay) swap(resp *http.Response) error {
 // event on cluster in drover.filter.events.dropped.
 func filterWatchBody(ctx context.Context, upstream io.ReadCloser, allow func(name string, labels map[string]string) bool, logger *slog.Logger, registry *watchRegistry, slot *watchSlot, metrics *metrics, cluster string) (io.ReadCloser, *watchRelay) {
 	reader, writer := io.Pipe()
-	registry.add(writer, false, slot)
-	metrics.watchOpened(ctx)
 	relay := &watchRelay{writer: writer, chunked: newUpstreamHolder(upstream)}
+	registry.add(writer, false, slot, nil, relay.chunked.finish)
+	metrics.watchOpened(ctx)
 
 	go func() {
 		defer func() {
 			registry.remove(writer)
 			metrics.watchClosed(ctx)
 			relay.chunked.finish()
+			clientConnOf(ctx).closeAfterEnd()
 		}()
 
 		body, generation := relay.chunked.current()

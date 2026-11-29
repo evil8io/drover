@@ -581,6 +581,178 @@ func TestListWatchWebsocketUpgrade(t *testing.T) {
 	}
 }
 
+// TestUpgradedWatchClosesTheConnectionAfterTheEnd checks that the service
+// closes the connection of a websocket client after the end of an upgraded
+// namespace watch, also when the client does not close it. The upstream ends
+// the stream with a close frame, and it keeps its connection open.
+func TestUpgradedWatchClosesTheConnectionAfterTheEnd(t *testing.T) {
+	t.Parallel()
+	read := make(chan struct{})
+	defer close(read)
+
+	allowed := eventLine("a")
+	h := newHarnessOpt(t, listUpstream(steveHandler("a"), func(w http.ResponseWriter, r *http.Request) {
+		conn, buffered, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		_, _ = buffered.Write(wsStream("", allowed))
+		_, _ = buffered.Write(wsFrame(true, opcodeClose, nil))
+		if err := buffered.Flush(); err != nil {
+			t.Errorf("write the upgrade response: %v", err)
+			return
+		}
+		<-read
+	}), func(cfg *Config) { cfg.closeWait = 50 * time.Millisecond })
+	serverURL, closed := closingServer(t, h)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(serverURL, "http://"))
+	if err != nil {
+		t.Fatalf("dial the service: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		t.Fatalf("set the deadline: %v", err)
+	}
+	req := h.request(t, http.MethodGet, listPath+"?watch=true", nil, http.Header{
+		"Authorization":         []string{callerToken},
+		"Connection":            []string{"Upgrade"},
+		"Upgrade":               []string{"websocket"},
+		"Sec-WebSocket-Key":     []string{handshakeKey},
+		"Sec-WebSocket-Version": []string{"13"},
+	})
+	if err := req.Write(conn); err != nil {
+		t.Fatalf("write the request: %v", err)
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, req)
+	if err != nil {
+		t.Fatalf("read the response: %v", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+
+	if frame := nextFrame(t, reader); string(frame.payload) != string(allowed) {
+		t.Fatalf("frame = %q, want the event %q", frame.payload, allowed)
+	}
+	if frame := nextFrame(t, reader); frame.opcode != opcodeClose {
+		t.Fatalf("frame = %+v, want the close frame", frame)
+	}
+	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("read after the close frame = %v, want io.EOF", err)
+	}
+	wantConnectionClosed(t, closed)
+}
+
+// idleUpgradedWatches answers a privileged namespace watch with a protocol
+// switch and the BOOKMARK event, and then sends nothing until release closes.
+// A watch with a selector other than the match-nothing selector gets a
+// websocket extension in the answer, so the swap of the upstream fails.
+func idleUpgradedWatches(t *testing.T, release <-chan struct{}) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		conn, buffered, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("hijack: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		extension := ""
+		if r.URL.Query().Get("labelSelector") != matchNothing {
+			extension = extensionsHeader + ": x-other\r\n"
+		}
+		_, _ = buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + extension + "\r\n")
+		_, _ = buffered.Write(wsTextMessage([]byte(bookmarkEvent)))
+		_ = buffered.Flush()
+		<-release
+	}
+}
+
+// TestServiceEndedUpgradedWatchClosesTheConnection checks that the service
+// closes the connection of a websocket client after it ends an upgraded
+// namespace watch itself, while the upstream watch sends nothing. The service
+// ends the stream after a failed swap, and at a drain.
+func TestServiceEndedUpgradedWatchClosesTheConnection(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		end  func(h *harness, namespaces *namespaceSet)
+	}{
+		{"failed swap", func(h *harness, namespaces *namespaceSet) {
+			namespaces.set(steveNamespace{name: "a", project: "p-1"})
+			h.clock.advance(time.Minute)
+		}},
+		{"drain", func(h *harness, _ *namespaceSet) { go h.svc.StartDrain() }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			defer close(release)
+
+			namespaces := newNamespaceSet()
+			h := newHarnessOpt(t, listUpstreamWithProjects(
+				namespaces.handler(), newProjectSet("p-1").handler(), idleUpgradedWatches(t, release),
+			), shortTTL, func(cfg *Config) { cfg.closeWait = 50 * time.Millisecond })
+			serverURL, closed := closingServer(t, h)
+
+			resp, reader, _ := dialMergedWatchAt(t, h, serverURL, listPath+"?watch=true", base64Subprotocol)
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("status = %d, want 101", resp.StatusCode)
+			}
+			if got := frameEvent(t, nextFrame(t, reader)); got != bookmarkEvent {
+				t.Fatalf("event = %q, want the BOOKMARK event", got)
+			}
+
+			test.end(h, namespaces)
+			for {
+				frame := nextFrame(t, reader)
+				if frame.opcode == opcodeClose {
+					break
+				}
+			}
+			if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+				t.Fatalf("read after the close frame = %v, want io.EOF", err)
+			}
+			wantConnectionClosed(t, closed)
+		})
+	}
+}
+
+// TestDrainClosesTheConnectionOfAnUpgradedMergedWatch checks that the service
+// closes the connection of a websocket client after a drain ends its merged
+// stream, also when the client does not close it.
+func TestDrainClosesTheConnectionOfAnUpgradedMergedWatch(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+
+	h := newHarnessOpt(t, collectionUpstream(
+		steveHandler("a"),
+		namespaceWatches(release, map[string][]string{"a": {podEvent("a")}}),
+	), withFanout, func(cfg *Config) { cfg.closeWait = 50 * time.Millisecond })
+	serverURL, closed := closingServer(t, h)
+
+	resp, reader, _ := dialMergedWatchAt(t, h, serverURL, podsPath+"?watch=true", binarySubprotocol)
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	if got := frameEvent(t, nextFrame(t, reader)); got != podEvent("a") {
+		t.Fatalf("event = %q, want %q", got, podEvent("a"))
+	}
+
+	go h.svc.StartDrain()
+	if frame := nextFrame(t, reader); frame.opcode != opcodeClose {
+		t.Fatalf("frame = %+v, want the close frame", frame)
+	}
+	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("read after the close frame = %v, want io.EOF", err)
+	}
+	wantConnectionClosed(t, closed)
+}
+
 // bookmarkEvent is the first event of openWatch. A BOOKMARK passes the event
 // filter, so it tells the test that the stream is open.
 const bookmarkEvent = `{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"1"}}}` + "\n"
@@ -612,9 +784,12 @@ func (p *projectSet) handler() http.HandlerFunc {
 }
 
 // shortTTL shortens the cache TTL, which is also the interval of the ticker
-// that re-reads the projects of a watch.
+// that re-reads the projects of a watch. It keeps the bound on the age of the
+// allowed set of a merged watch long, because a fetch under the race detector
+// can take longer than two short TTLs.
 func shortTTL(cfg *Config) {
 	cfg.CacheTTL = 20 * time.Millisecond
+	cfg.staleAfter = 10 * time.Second
 }
 
 // openWatch answers a watch with one BOOKMARK event, and keeps the stream
