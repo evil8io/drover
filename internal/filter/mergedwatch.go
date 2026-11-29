@@ -46,12 +46,44 @@ const (
 	// this bound, a client that does not read keeps them in memory until the
 	// upstream watches end.
 	mergedWriteTimeout = 30 * time.Second
+
+	// maxMergedEventSize is the largest event of an upstream watch that a
+	// merge reads. etcd refuses a request above 1.5 MiB by default, and
+	// the JSON of a stored object can be larger than its stored form, for
+	// example by the base64 text of binary data. The limit is twice the etcd
+	// default.
+	maxMergedEventSize = 3 << 20
+
+	// mergedEventSlots and mergedEventSlotsPerCaller bound the events of all
+	// merges in memory, for the service and for one caller. Each event slot
+	// holds at most two copies of one event of maxMergedEventSize, and the
+	// spare bytes of its last read block.
+	mergedEventSlots          = 16
+	mergedEventSlotsPerCaller = 4
+
+	// eventReadBuffer is the read buffer of one upstream watch of a merge.
+	// It stays small, because each upstream watch of each merge holds one.
+	eventReadBuffer = 512
+
+	// firstEventBlock and eventBlock are the smallest and the largest block
+	// in which readEvent reads an event.
+	firstEventBlock = 1 << 10
+	eventBlock      = 64 << 10
+
+	// frameHeadroom is the largest header of a websocket frame of the
+	// server: two bytes and an extended length of eight bytes.
+	frameHeadroom = 10
 )
 
-// errStalledClient ends the stream of a merged watch whose client did not
-// take a write within mergedWriteTimeout. The error, not a clean end, makes
-// the reverse proxy drop the connection.
-var errStalledClient = errors.New("the client of the merged watch did not read an event in time")
+var (
+	// errStalledClient ends the stream of a merged watch whose client did
+	// not take a write within mergedWriteTimeout. The error, not a clean end,
+	// makes the reverse proxy drop the connection.
+	errStalledClient = errors.New("the client of the merged watch did not read an event in time")
+
+	errEventTooLarge = errors.New("the upstream event is above the size limit")
+	errNotAnEvent    = errors.New("the upstream stream has a value that is not a JSON object or array")
+)
 
 // upstreamWatch is one open watch of one namespace.
 type upstreamWatch struct {
@@ -75,6 +107,13 @@ type watchMerge struct {
 
 	stop chan struct{}
 	once sync.Once
+
+	// ctx ends when the merge ends, and cancel ends it. turn is held by the
+	// one upstream watch that reads and writes an event, so a merge holds at
+	// most one event slot.
+	ctx    context.Context
+	cancel context.CancelFunc
+	turn   chan struct{}
 
 	mu       sync.Mutex
 	bodies   []io.Closer
@@ -320,6 +359,7 @@ func stripUpgrade(header http.Header) {
 func (s *Service) newMerge(req *http.Request, target collectionTarget, slot *watchSlot) (*watchMerge, *http.Response) {
 	ctx := req.Context()
 	reader, writer := io.Pipe()
+	mergeCtx, cancel := context.WithCancel(ctx)
 	merge := &watchMerge{
 		svc:      s,
 		cluster:  target.cluster,
@@ -327,6 +367,9 @@ func (s *Service) newMerge(req *http.Request, target collectionTarget, slot *wat
 		caller:   slot.caller,
 		writer:   writer,
 		stop:     make(chan struct{}),
+		ctx:      mergeCtx,
+		cancel:   cancel,
+		turn:     make(chan struct{}, 1),
 	}
 
 	key := req.Header.Get("Sec-Websocket-Key")
@@ -403,28 +446,212 @@ func (u *mergedUpgrade) Close() error {
 // the client. The upstream applies the credentials of the caller and the
 // namespace, so every event of it belongs to the client and the merge drops
 // none. The end of the upstream ends the merged stream.
+//
+// An event in memory holds an event slot, from the read of the event until
+// its write ends. An idle upstream watch waits for the first byte of its next
+// event without a slot, and an upstream watch that waits for a slot leaves
+// the rest of its event on the connection. The memory of the events of all
+// merges thus depends on the slot limits and on maxMergedEventSize only, not
+// on the count of streams or namespaces.
 func (m *watchMerge) follow(ctx context.Context, stream upstreamWatch) {
-	decoder := json.NewDecoder(stream.body)
+	src := bufio.NewReaderSize(stream.body, eventReadBuffer)
 	for {
-		var raw json.RawMessage
-		if err := decoder.Decode(&raw); err != nil {
-			if ctx.Err() == nil {
-				m.end("ended a merged watch, because an upstream watch ended", "namespace", stream.namespace)
-			}
+		if err := skipJSONSpace(src); err != nil {
+			m.upstreamFailed(ctx, stream.namespace, err)
 			return
 		}
-		if isBookmark(raw) {
-			if m.watchList {
-				if err := m.endInitialEvents(raw); err != nil {
-					return
-				}
-			}
-			continue
+		if !m.takeSlot() {
+			return
 		}
-		if err := m.write(raw); err != nil {
+		event, err := readEvent(src, m.svc.maxEventSize)
+		if err != nil {
+			m.returnSlot()
+			m.upstreamFailed(ctx, stream.namespace, err)
+			return
+		}
+		err = m.forward(event)
+		m.returnSlot()
+		if err != nil {
 			return
 		}
 	}
+}
+
+// upstreamFailed ends the merged stream after a failed read of an upstream
+// watch. An event above the size limit gets the ERROR event of expire first,
+// so that the client lists again. A client that watches again from its last
+// resourceVersion would get the same event again.
+func (m *watchMerge) upstreamFailed(ctx context.Context, namespace string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	if errors.Is(err, errEventTooLarge) {
+		m.expire(serviceName+": an event of the merged watch is above the size limit of "+strconv.Itoa(m.svc.maxEventSize)+" bytes",
+			"ended a merged watch, because an upstream event is above the size limit",
+			"namespace", namespace, "limit", m.svc.maxEventSize)
+		return
+	}
+	m.end("ended a merged watch, because an upstream watch ended", "namespace", namespace)
+}
+
+// takeSlot waits for the turn of the merge, then for an event slot of the
+// caller. It reports false when the merge ends first.
+func (m *watchMerge) takeSlot() bool {
+	select {
+	case m.turn <- struct{}{}:
+	case <-m.ctx.Done():
+		return false
+	}
+	if m.ctx.Err() != nil || !m.svc.eventSlots.acquire(m.ctx, m.caller) {
+		<-m.turn
+		return false
+	}
+	return true
+}
+
+// returnSlot returns the event slot and the turn that takeSlot took.
+func (m *watchMerge) returnSlot() {
+	m.svc.eventSlots.release(m.caller)
+	<-m.turn
+}
+
+// forward writes one event of an upstream watch to the client. It drops a
+// BOOKMARK, and it counts the bookmark that ends the initial events of a
+// watch-list.
+func (m *watchMerge) forward(event []byte) error {
+	raw := json.RawMessage(event[frameHeadroom:])
+	if isBookmark(raw) {
+		if m.watchList {
+			return m.endInitialEvents(raw)
+		}
+		return nil
+	}
+	return m.writeEvent(event)
+}
+
+// readEvent reads the next JSON object or array of src, which is the next
+// event of an upstream watch. It does not depend on a newline between two
+// events. It returns errEventTooLarge when the event has more than limit
+// bytes, before it reads the rest of the event.
+//
+// It reads the event in blocks, and it copies the blocks into one buffer of
+// the exact size. A buffer that grows by append can hold an earlier copy of
+// the event while it grows, and it can keep spare capacity. The buffer has
+// frameHeadroom free bytes before the event and room for one byte after it,
+// so writeEvent adds the frame header and the newline without a new copy.
+func readEvent(src *bufio.Reader, limit int) ([]byte, error) {
+	var blocks [][]byte
+	size, depth := 0, 0
+	started, inString, escaped := false, false, false
+	for {
+		if _, err := src.Peek(1); err != nil {
+			if started && errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		chunk, _ := src.Peek(src.Buffered())
+		start, end := 0, -1
+		if !started {
+			for start < len(chunk) && isJSONSpace(chunk[start]) {
+				start++
+			}
+			if start == len(chunk) {
+				_, _ = src.Discard(start)
+				continue
+			}
+			if c := chunk[start]; c != '{' && c != '[' {
+				return nil, errNotAnEvent
+			}
+			started = true
+		}
+		for i := start; i < len(chunk) && end < 0; i++ {
+			switch c := chunk[i]; {
+			case escaped:
+				escaped = false
+			case inString:
+				escaped = c == '\\'
+				inString = c != '"'
+			case c == '"':
+				inString = true
+			case c == '{' || c == '[':
+				depth++
+			case c == '}' || c == ']':
+				depth--
+				if depth == 0 {
+					end = i + 1
+				}
+			}
+		}
+		stop := len(chunk)
+		if end >= 0 {
+			stop = end
+		}
+		if size += stop - start; size > limit {
+			return nil, errEventTooLarge
+		}
+		blocks = appendBlocks(blocks, chunk[start:stop])
+		_, _ = src.Discard(stop)
+		if end >= 0 {
+			break
+		}
+	}
+
+	event := make([]byte, frameHeadroom, frameHeadroom+size+1)
+	for _, block := range blocks {
+		event = append(event, block...)
+	}
+	if !json.Valid(event[frameHeadroom:]) {
+		return nil, errNotAnEvent
+	}
+	return event, nil
+}
+
+// appendBlocks appends part to the last block of blocks. The first block has
+// firstEventBlock bytes, and each next block has twice the size of the block
+// before it, up to eventBlock bytes. A small event thus takes a small block,
+// and the blocks of a large event have at most eventBlock spare bytes.
+func appendBlocks(blocks [][]byte, part []byte) [][]byte {
+	for len(part) > 0 {
+		last := len(blocks) - 1
+		if last < 0 || len(blocks[last]) == cap(blocks[last]) {
+			size := firstEventBlock
+			if last >= 0 {
+				size = min(2*cap(blocks[last]), eventBlock)
+			}
+			blocks = append(blocks, make([]byte, 0, size))
+			last++
+		}
+		n := min(len(part), cap(blocks[last])-len(blocks[last]))
+		blocks[last] = append(blocks[last], part[:n]...)
+		part = part[n:]
+	}
+	return blocks
+}
+
+// skipJSONSpace discards the white space at the start of src, and waits until
+// src has the first byte of the next value. The newline after an event thus
+// does not count as the start of the next event.
+func skipJSONSpace(src *bufio.Reader) error {
+	for {
+		if _, err := src.Peek(1); err != nil {
+			return err
+		}
+		chunk, _ := src.Peek(src.Buffered())
+		spaces := 0
+		for spaces < len(chunk) && isJSONSpace(chunk[spaces]) {
+			spaces++
+		}
+		_, _ = src.Discard(spaces)
+		if spaces < len(chunk) {
+			return nil
+		}
+	}
+}
+
+// isJSONSpace reports whether c is white space between two JSON values.
+func isJSONSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
 // isBookmark reports whether the event is a BOOKMARK. The merged stream
@@ -532,6 +759,22 @@ func mergedBookmark(object json.RawMessage, version string) (json.RawMessage, er
 	return json.Marshal(map[string]any{"type": watchBookmark, "object": fields})
 }
 
+// writeEvent sends one event that readEvent returned to the client, in the
+// encoding of its transport. It writes the frame header and the newline into
+// the free bytes of the buffer of the event.
+func (m *watchMerge) writeEvent(event []byte) error {
+	end := len(event) + 1
+	event = event[:end]
+	event[end-1] = '\n'
+	start := frameHeadroom
+	if m.upgraded {
+		header := dataFrameHeader(opcodeText, end-frameHeadroom)
+		start -= len(header)
+		copy(event[start:], header)
+	}
+	return m.writeRaw(event[start:end])
+}
+
 // write sends one event to the client, in the encoding of its transport.
 func (m *watchMerge) write(raw json.RawMessage) error {
 	line := make([]byte, 0, len(raw)+1)
@@ -629,6 +872,7 @@ func (m *watchMerge) finishOnEnd(ctx context.Context) {
 	for _, body := range bodies {
 		_ = body.Close()
 	}
+	m.cancel()
 }
 
 // readClientFrames reads the frames that the client sends on an upgraded

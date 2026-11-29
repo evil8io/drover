@@ -106,6 +106,12 @@ type Config struct {
 	// closeWait replaces closeFrameWait as the time after the end of a
 	// websocket stream before the service closes the connection, for a test.
 	closeWait time.Duration
+	// eventSlots, eventSlotsPerCaller, and maxEventSize replace
+	// mergedEventSlots, mergedEventSlotsPerCaller, and maxMergedEventSize,
+	// for a test.
+	eventSlots          int
+	eventSlotsPerCaller int
+	maxEventSize        int
 }
 
 // Service proxies a Rancher server. It implements http.Handler.
@@ -132,6 +138,10 @@ type Service struct {
 	staleAfter         time.Duration
 	mergedWriteTimeout time.Duration
 	closeWait          time.Duration
+	// eventSlots bounds the events of all merged watches in memory, and
+	// maxEventSize bounds one such event.
+	eventSlots   *inflightSlots
+	maxEventSize int
 
 	draining atomic.Bool
 	watches  *watchRegistry
@@ -234,6 +244,18 @@ func New(cfg Config) (*Service, error) {
 	if closeWait <= 0 {
 		closeWait = closeFrameWait
 	}
+	eventSlots := cfg.eventSlots
+	if eventSlots <= 0 {
+		eventSlots = mergedEventSlots
+	}
+	eventSlotsPerCaller := cfg.eventSlotsPerCaller
+	if eventSlotsPerCaller <= 0 {
+		eventSlotsPerCaller = mergedEventSlotsPerCaller
+	}
+	maxEventSize := cfg.maxEventSize
+	if maxEventSize <= 0 {
+		maxEventSize = maxMergedEventSize
+	}
 	meterProvider := cfg.MeterProvider
 	if meterProvider == nil {
 		meterProvider = otel.GetMeterProvider()
@@ -272,6 +294,8 @@ func New(cfg Config) (*Service, error) {
 		staleAfter:               staleAfter,
 		mergedWriteTimeout:       writeTimeout,
 		closeWait:                closeWait,
+		eventSlots:               newInflightSlots(eventSlots, eventSlotsPerCaller),
+		maxEventSize:             maxEventSize,
 	}
 	svc.proxy = &httputil.ReverseProxy{
 		Rewrite:       svc.rewrite,

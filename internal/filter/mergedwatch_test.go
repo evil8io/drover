@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1124,6 +1125,221 @@ func TestMergedWatchEndsWhenTheAllowedSetIsNotRead(t *testing.T) {
 	}
 }
 
+// unreadMergedWatch opens a cluster-wide watch through RoundTrip, without a
+// connection, and returns the answer. The body is a pipe that the test does
+// not read, so a write of the merge waits until the write timeout.
+func unreadMergedWatch(t *testing.T, h *harness, header http.Header) *http.Response {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, h.upstream.server.URL+podsPath+"?watch=true", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	for name, values := range header {
+		req.Header[name] = values
+	}
+	resp, err := h.svc.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	return resp
+}
+
+// eventSlotsHeld returns the event slots that caller holds, and the event
+// slots that all callers hold together.
+func eventSlotsHeld(svc *Service, caller string) (held, total int) {
+	slots := svc.eventSlots
+	slots.mu.Lock()
+	defer slots.mu.Unlock()
+	if entry, ok := slots.callers[caller]; ok {
+		held = len(entry.slots)
+	}
+	return held, len(slots.global)
+}
+
+// TestMergedWatchEventSlotsBoundTheEventsOfAClientThatDoesNotRead checks that
+// the merged watches of one caller whose client does not read hold at most
+// the event slots of the caller, so at most that count of events is in
+// memory, whatever the count of streams and namespaces. It also checks that
+// the write timeout ends each stream and returns its slot.
+func TestMergedWatchEventSlotsBoundTheEventsOfAClientThatDoesNotRead(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+
+	var ended atomic.Int32
+	h := newHarnessOpt(t, collectionUpstream(steveHandler("a", "b", "c"), func(w http.ResponseWriter, r *http.Request) {
+		namespace, _, _ := splitNamespaced(r.URL.Path)
+		w.Header().Set("Content-Type", jsonContentType)
+		w.WriteHeader(http.StatusOK)
+		writeWatchLines(w, []string{podEvent(namespace)})
+		select {
+		case <-r.Context().Done():
+			ended.Add(1)
+		case <-release:
+		}
+	}), withFanout, func(cfg *Config) {
+		cfg.eventSlots = 3
+		cfg.eventSlotsPerCaller = 2
+		cfg.writeTimeout = 200 * time.Millisecond
+	})
+
+	const streams, namespaces = 4, 3
+	for range streams {
+		unreadMergedWatch(t, h, callerHeader())
+	}
+
+	caller := slotCaller("c-1", allowedSet{user: callerUsername}, callerHeader())
+	most := 0
+	if !waitFor(func() bool {
+		held, _ := eventSlotsHeld(h.svc, caller)
+		most = max(most, held)
+		return ended.Load() == streams*namespaces
+	}) {
+		t.Fatalf("upstream watches that ended = %d, want %d", ended.Load(), streams*namespaces)
+	}
+	if most != 2 {
+		t.Errorf("most event slots of the caller at one time = %d, want the limit 2", most)
+	}
+	if !waitFor(func() bool { held, total := eventSlotsHeld(h.svc, caller); return held == 0 && total == 0 }) {
+		held, total := eventSlotsHeld(h.svc, caller)
+		t.Errorf("event slots after the end = %d of the caller and %d in total, want 0", held, total)
+	}
+}
+
+// TestMergedWatchOfASecondCallerGetsItsEventsWhileTheFirstHoldsItsSlots
+// checks that a caller whose clients do not read holds its own event slots
+// only, so that the merged watch of another caller still gets its events.
+func TestMergedWatchOfASecondCallerGetsItsEventsWhileTheFirstHoldsItsSlots(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+
+	h := newHarnessOpt(t, collectionUpstream(
+		steveHandler("a"),
+		namespaceWatches(release, map[string][]string{"a": {podEvent("a")}}),
+	), withFanout, func(cfg *Config) {
+		cfg.eventSlots = 3
+		cfg.eventSlotsPerCaller = 2
+	})
+
+	for range 3 {
+		unreadMergedWatch(t, h, callerHeader())
+	}
+	caller := slotCaller("c-1", allowedSet{user: callerUsername}, callerHeader())
+	if !waitFor(func() bool { held, _ := eventSlotsHeld(h.svc, caller); return held == 2 }) {
+		held, _ := eventSlotsHeld(h.svc, caller)
+		t.Fatalf("event slots of the first caller = %d, want 2", held)
+	}
+
+	_, reader := startMergedWatchWith(t, h, podsPath+"?watch=true", otherCallerHeader())
+	if got := nextEvent(t, reader); got != podEvent("a") {
+		t.Errorf("event of the second caller = %q, want %q", got, podEvent("a"))
+	}
+	if held, _ := eventSlotsHeld(h.svc, caller); held != 2 {
+		t.Errorf("event slots of the first caller = %d, want 2", held)
+	}
+}
+
+// TestMergedWatchEndsOnAnEventAboveTheSizeLimit checks that an upstream event
+// above the size limit ends the stream after the ERROR event with the Status
+// 410 Expired, so that the client lists again.
+func TestMergedWatchEndsOnAnEventAboveTheSizeLimit(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+
+	large := sizedEvent("a", 1, 2048) + "\n"
+	h := newHarnessOpt(t, collectionUpstream(
+		steveHandler("a"),
+		namespaceWatches(release, map[string][]string{"a": {podEvent("a"), large}}),
+	), withFanout, func(cfg *Config) { cfg.maxEventSize = 1024 })
+
+	_, reader := startMergedWatch(t, h, podsPath+"?watch=true")
+	if got := nextEvent(t, reader); got != podEvent("a") {
+		t.Fatalf("event = %q, want %q", got, podEvent("a"))
+	}
+	wantExpiredEvent(t, nextEvent(t, reader), "above the size limit of 1024 bytes")
+	wantCleanEnd(t, reader, "the stream stayed open after an event above the size limit")
+	wantLog(t, h, "ended a merged watch, because an upstream event is above the size limit", "namespace=a", "limit=1024")
+}
+
+// sizedEvent returns the ADDED event of pod n of the namespace, with an
+// annotation of pad bytes. Another annotation has the characters that end a
+// JSON object or array inside a string, with an escaped quote.
+func sizedEvent(namespace string, n, pad int) string {
+	return `{"type":"ADDED","object":{"metadata":{"name":"pod-` + strconv.Itoa(n) + `","namespace":"` + namespace +
+		`","annotations":{"pad":"` + strings.Repeat("x", pad) + `","text":"} ] \" \\"}}}}`
+}
+
+// TestMergedWatchKeepsTheOrderOfEventsOfDifferentSizes checks that a client
+// that reads gets each event of each upstream watch, in the order of that
+// upstream watch, on each transport. The events are smaller and larger than
+// the read buffer and the read blocks, and two of them have no newline
+// between them.
+func TestMergedWatchKeepsTheOrderOfEventsOfDifferentSizes(t *testing.T) {
+	t.Parallel()
+	a := []string{sizedEvent("a", 0, 0), sizedEvent("a", 1, 200<<10), sizedEvent("a", 2, 10), sizedEvent("a", 3, 70<<10), sizedEvent("a", 4, 100)}
+	b := []string{sizedEvent("b", 0, 100), sizedEvent("b", 1, 300<<10)}
+	lines := map[string][]string{
+		"a": {a[0] + "\n", a[1] + "\n", a[2] + a[3] + "\n", a[4] + "\r\n  "},
+		"b": {b[0] + "\n", b[1] + "\n"},
+	}
+	want := map[string][]string{}
+	for _, event := range append(slices.Clone(a), b...) {
+		var parsed struct {
+			Object struct {
+				Metadata struct {
+					Namespace string `json:"namespace"`
+				} `json:"metadata"`
+			} `json:"object"`
+		}
+		if err := json.Unmarshal([]byte(event), &parsed); err != nil {
+			t.Fatalf("parse the test event: %v", err)
+		}
+		want[parsed.Object.Metadata.Namespace] = append(want[parsed.Object.Metadata.Namespace], event+"\n")
+	}
+
+	for _, upgraded := range []bool{false, true} {
+		t.Run(map[bool]string{false: "chunked", true: "websocket"}[upgraded], func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			defer close(release)
+			h := newHarnessOpt(t, collectionUpstream(steveHandler("a", "b"), namespaceWatches(release, lines)), withFanout)
+
+			var next func() string
+			if upgraded {
+				resp, reader, _ := dialMergedWatch(t, h, podsPath+"?watch=true", binarySubprotocol)
+				if resp.StatusCode != http.StatusSwitchingProtocols {
+					t.Fatalf("status = %d, want 101", resp.StatusCode)
+				}
+				next = func() string { return frameEvent(t, nextFrame(t, reader)) }
+			} else {
+				_, reader := startMergedWatch(t, h, podsPath+"?watch=true")
+				next = func() string { return nextEvent(t, reader) }
+			}
+
+			got := map[string][]string{}
+			for range len(a) + len(b) {
+				event := next()
+				namespace := "a"
+				if strings.Contains(event, `"namespace":"b"`) {
+					namespace = "b"
+				}
+				got[namespace] = append(got[namespace], event)
+			}
+			for _, namespace := range []string{"a", "b"} {
+				if !slices.Equal(got[namespace], want[namespace]) {
+					t.Errorf("events of namespace %s: got %d events, want %d in the order of the upstream watch", namespace, len(got[namespace]), len(want[namespace]))
+				}
+			}
+		})
+	}
+}
+
 // TestMergedWatchEndsWhenItsClientDoesNotRead checks that the merge ends the
 // stream when its client does not take an event within the write timeout. It
 // also checks that the merge then closes its upstream watches, and that it
@@ -1146,19 +1362,7 @@ func TestMergedWatchEndsWhenItsClientDoesNotRead(t *testing.T) {
 		}
 	}), withFanout, func(cfg *Config) { cfg.writeTimeout = 50 * time.Millisecond })
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, h.upstream.server.URL+podsPath+"?watch=true", nil)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
-	}
-	req.Header.Set("Authorization", callerToken)
-	resp, err := h.svc.RoundTrip(req)
-	if err != nil {
-		t.Fatalf("round trip: %v", err)
-	}
-	t.Cleanup(func() { _ = resp.Body.Close() })
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
+	resp := unreadMergedWatch(t, h, callerHeader())
 
 	select {
 	case <-closed:

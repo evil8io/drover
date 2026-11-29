@@ -398,18 +398,24 @@ func (f *frameFilter) emit(raw json.RawMessage) error {
 // dataFrame returns one final unmasked frame with opcode and payload. A
 // server-to-client frame has no mask.
 func dataFrame(opcode byte, payload []byte) []byte {
+	return append(dataFrameHeader(opcode, len(payload)), payload...)
+}
+
+// dataFrameHeader returns the header of one final unmasked frame with opcode
+// and a payload of length bytes.
+func dataFrameHeader(opcode byte, length int) []byte {
 	frame := []byte{0x80 | opcode}
 	switch {
-	case len(payload) < 126:
-		frame = append(frame, byte(len(payload)))
-	case len(payload) <= math.MaxUint16:
+	case length < 126:
+		frame = append(frame, byte(length))
+	case length <= math.MaxUint16:
 		frame = append(frame, 126)
-		frame = binary.BigEndian.AppendUint16(frame, uint16(len(payload)))
+		frame = binary.BigEndian.AppendUint16(frame, uint16(length))
 	default:
 		frame = append(frame, 127)
-		frame = binary.BigEndian.AppendUint64(frame, uint64(len(payload)))
+		frame = binary.BigEndian.AppendUint64(frame, uint64(length))
 	}
-	return append(frame, payload...)
+	return frame
 }
 
 func (f *frameFilter) write(p []byte) error {
