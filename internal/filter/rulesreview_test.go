@@ -3,6 +3,7 @@ package filter
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -259,6 +260,40 @@ func TestListServiceAccountCachesDenial(t *testing.T) {
 	}
 	if got := h.upstream.countPath(rulesReviewTestPath); got != 2 {
 		t.Errorf("rules review requests = %d, want 2", got)
+	}
+}
+
+// TestDeniedServiceAccountTokensShareTheLimitOfTheirSubject checks that the
+// tokens of one ServiceAccount whose rules do not contain a namespace take
+// one fetch limiter after their first fetch. A rate of 0.1 per second gives a
+// burst of 1, and one cache TTL later the limiter has one token again.
+func TestDeniedServiceAccountTokensShareTheLimitOfTheirSubject(t *testing.T) {
+	t.Parallel()
+	h := newHarnessOpt(t, rulesUpstream(rulesReviewHandler(), namespaceListHandler), func(cfg *Config) {
+		cfg.FetchRatePerCaller = 0.1
+	})
+	var tokens []http.Header
+	for i := range 4 {
+		token := "Bearer " + fakeJWT(fmt.Sprintf(`{"sub":%q,"jti":"%d"}`, serviceAccountSubjectValue, i))
+		tokens = append(tokens, http.Header{"Authorization": []string{token}})
+	}
+	throttled := func() int {
+		count := 0
+		for _, header := range tokens {
+			resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, header))
+			if resp.StatusCode == http.StatusTooManyRequests {
+				count++
+			}
+		}
+		return count
+	}
+
+	if got := throttled(); got != 0 {
+		t.Fatalf("throttled first fetches = %d, want 0, each token takes its own limiter first", got)
+	}
+	h.clock.advance(defaultCacheTTL)
+	if got := throttled(); got != len(tokens)-1 {
+		t.Errorf("throttled fetches one TTL later = %d, want %d, the tokens share the limiter of their subject", got, len(tokens)-1)
 	}
 }
 

@@ -248,7 +248,7 @@ A chunked watch stream of a client that does not read has the same problem. Afte
 
 For `--max-watches-per-caller` and `--fanout-max-inflight-per-caller`, a caller is one Rancher user, the user in the SelfSubjectReview of the caller. A user with more than one token is one caller. A ServiceAccount is one caller per cluster, by the subject in the payload of its token. The service does not verify that subject (see Logging). When the service cannot read the user, a caller is one credential.
 
-For `--fetch-rate-per-caller`, a caller is one credential until the first fetch of an allowed set with that credential. The service reads the user in that fetch. After that fetch, a caller is that user, as for the two flags above. When the user does not have a limit yet, the limit of the credential becomes the limit of the user, with the tokens that the first fetch took.
+For `--fetch-rate-per-caller`, a caller is one credential until the first fetch of an allowed set with that credential. The service reads the user in that fetch. After that fetch, a caller is that user, as for the two flags above. For a ServiceAccount, that user is the subject of the token, also when the rules of the caller do not contain a namespace. When the user does not have a limit yet, the limit of the credential becomes the limit of the user, with the tokens that the first fetch took.
 
 The upstream is the Rancher Service inside the cluster, for example `http://rancher.cattle-system.svc`. The public hostname is not a valid upstream, because the Gateway or the Ingress routes the filtered paths on that hostname back to the service.
 
@@ -290,10 +290,11 @@ A log line for a review has the fields `cluster`, `outcome`, and `status`. The v
 Both kinds of log line have the field `user`, with the Rancher user id of the caller from a SelfSubjectReview. The field is present only when the service resolves that id. For a ServiceAccount caller, `user` is the subject of the token, for example `system:serviceaccount:<namespace>:<name>`. The service reads that subject from the payload of the token. It does not verify the subject. The service learns only from the rules review that the token authenticates. The service uses that subject for these items:
 
 - the watch slots, the in-flight slots, the event slots, and the upstream watch connections of the caller,
+- the fetch limit per caller, also when the rules of the caller do not contain a namespace,
 - the field `user` of the log lines,
 - the span attribute `drover.user`.
 
-The missing verification matters only when two conditions are true. First, another JWT authenticator of the cluster accepts a token whose `sub` claim starts with `system:serviceaccount:`. Second, the identity of that token has a ClusterRoleBinding that gives `get` on `namespaces` with `resourceNames`. Without such a binding, the allowed set is denied. The caller then gets the native 403 error. When both conditions are true, the caller of such a token counts against the limits of that ServiceAccount. Its log lines and spans contain the name of that ServiceAccount. A metric attribute does not contain the user name, because a user name has an unbounded value set. When an attribute has an unbounded value set, the cardinality of the metric is unbounded.
+The missing verification matters only when another JWT authenticator of the cluster accepts a token whose `sub` claim starts with `system:serviceaccount:`. The caller of such a token then counts against the fetch limit of that ServiceAccount. The other items need a second condition: the identity of that token has a ClusterRoleBinding that gives `get` on `namespaces` with `resourceNames`. Without such a binding, the allowed set is denied. The caller then gets the native 403 error. When both conditions are true, the caller of such a token counts against the other limits of that ServiceAccount. Its log lines and spans contain the name of that ServiceAccount. A metric attribute does not contain the user name, because a user name has an unbounded value set. When an attribute has an unbounded value set, the cardinality of the metric is unbounded.
 
 The service never logs a token, a cookie, a request body, or a header value outside a fixed set of names. Of a websocket handshake, it logs only these values:
 
