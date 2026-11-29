@@ -1104,6 +1104,46 @@ func TestListProjectKeepsTheRoleAndPolicyOfAnotherWriter(t *testing.T) {
 	assertOperatorObjects(t, setup, text, data)
 }
 
+// TestListProjectReadsAnObjectOfAnotherWriterOncePerInterval checks two
+// events of a project whose names collide with objects of another writer. A
+// project owner can edit the project in a loop.
+func TestListProjectReadsAnObjectOfAnotherWriterOncePerInterval(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("grafana", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	operatorObjects(setup.bao)
+	markedProject(fake, "p-acct")
+	var space namespace
+	space.Metadata.Name, space.Metadata.UID = openbaoNamespace, "uid-bao"
+	space.Metadata.Annotations = map[string]string{projectAnnotation: acctCluster + ":p-acct"}
+	fake.addNamespace(space)
+	setup.syncer.setAccounts(acctCluster, accountState{projects: []string{"p-acct"}, openbao: "uid-bao"})
+	setup.syncer.setClusters(map[string]map[string]project{acctCluster: {}})
+	listTrustProject(t, setup, "grafana")
+	setup.bao.reset()
+	offset := len(setup.logs.String())
+
+	setup.clock.advance(time.Minute)
+	listTrustProject(t, setup, "grafana")
+
+	requests := setup.bao.all()
+	for _, path := range []string{
+		"/v1/sys/policies/acl/" + policyNameOf("grafana", "project-member"),
+		"/v1/kubernetes/c-1/roles/grafana-read-only",
+	} {
+		if got := countRequests(requests, http.MethodGet, path); got != 0 {
+			t.Errorf("reads of %s in the second event = %d, want 0", path, got)
+		}
+	}
+	if logs := setup.logs.String()[offset:]; strings.Contains(logs, "has another writer") {
+		t.Errorf("the second event wrote a conflict line:\n%s", logs)
+	}
+	if _, ok := setup.bao.login(githubMount, "c-1_grafana_deploy"); ok {
+		t.Error("the second event wrote the login role for the policy of the other writer")
+	}
+}
+
 func TestReconcileUpdatesTheRoleAndPolicyOfAnEarlierRelease(t *testing.T) {
 	t.Parallel()
 	fake := newAccountsFake(t)

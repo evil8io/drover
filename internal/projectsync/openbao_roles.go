@@ -151,6 +151,27 @@ func (w *openbaoWriter) markVerified(cluster, key string) {
 		w.verified[cluster] = make(map[string]time.Time)
 	}
 	w.verified[cluster][key] = w.now()
+	delete(w.conflicts[cluster], key)
+}
+
+// markConflict stores the time of a read that found the object key of
+// cluster with another writer.
+func (w *openbaoWriter) markConflict(cluster, key string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.conflicts[cluster] == nil {
+		w.conflicts[cluster] = make(map[string]time.Time)
+	}
+	w.conflicts[cluster][key] = w.now()
+}
+
+// conflicted reports whether a read within openbaoVerifyAfter found the
+// object key of cluster with another writer.
+func (w *openbaoWriter) conflicted(cluster, key string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	at, ok := w.conflicts[cluster][key]
+	return ok && w.now().Sub(at) < openbaoVerifyAfter
 }
 
 // keepVerified forgets every object of cluster that wanted does not have.
@@ -160,6 +181,11 @@ func (w *openbaoWriter) keepVerified(cluster string, wanted map[string]bool) {
 	for key := range w.verified[cluster] {
 		if !wanted[key] {
 			delete(w.verified[cluster], key)
+		}
+	}
+	for key := range w.conflicts[cluster] {
+		if !wanted[key] {
+			delete(w.conflicts[cluster], key)
 		}
 	}
 	for key := range w.credentials[cluster] {
@@ -177,6 +203,7 @@ func (w *openbaoWriter) forget(cluster string, keys ...string) {
 	defer w.mu.Unlock()
 	for _, key := range keys {
 		delete(w.verified[cluster], key)
+		delete(w.conflicts[cluster], key)
 		delete(w.credentials[cluster], key)
 	}
 }
@@ -483,6 +510,7 @@ func (s *Syncer) keepObject(ctx context.Context, cluster, kind, name, key string
 			w.markVerified(cluster, key)
 			return nil
 		case !w.claim(cluster, key, own):
+			w.markConflict(cluster, key)
 			s.metrics.syncError(ctx)
 			s.logger.WarnContext(ctx, "the OpenBao "+kind+" has another writer, so the service does not write it",
 				"cluster", cluster, "name", name)
@@ -804,17 +832,23 @@ func (s *Syncer) dropGoneClusters(ctx context.Context, token string, names []str
 // cluster, for the project watch, with keepRole and keepPolicy. It reads each
 // object before a write, because the project list of the run does not have a
 // new project. It skips an object that the service read or wrote within
-// openbaoVerifyAfter. On the first failure it gives up, and the reconcile run
+// openbaoVerifyAfter, and an object that a read within openbaoVerifyAfter
+// found with another writer. On the first failure it gives up, and the reconcile run
 // repeats the work. A missing mount also waits for the reconcile run, which
 // creates it.
 func (s *Syncer) writeOpenBaoProject(ctx context.Context, cluster, name string) {
 	w := s.openbao
 	for _, role := range accountRoles {
-		err := s.keepRole(ctx, cluster, name, role, true)
-		if err == nil {
+		policy := w.policyName(cluster, name, role)
+		var err error
+		// A project owner can edit the project in a loop. The reconcile run
+		// reads an object of another writer again, and reports it.
+		if w.conflicted(cluster, roleKey(roleName(name, role))) || w.conflicted(cluster, policyKey(policy)) {
+			err = errOpenBaoConflict
+		} else if err = s.keepRole(ctx, cluster, name, role, true); err == nil {
 			err = s.keepPolicy(ctx, cluster, name, role, true)
 		}
-		w.setCredentials(cluster, w.policyName(cluster, name, role), err)
+		w.setCredentials(cluster, policy, err)
 		switch {
 		case missingMount(err):
 			s.logger.InfoContext(ctx, "the OpenBao mount does not exist yet", "cluster", cluster, "mount", w.mount(cluster))
