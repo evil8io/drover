@@ -128,8 +128,10 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 		if throttled, err := s.waitFetch(ctx, s.callers.get(caller), limitCaller); throttled != nil || err != nil {
 			return allowedSet{}, throttled, err
 		}
-		if throttled, err := s.waitFetch(ctx, s.limiter, limitShared); throttled != nil || err != nil {
-			return allowedSet{}, throttled, err
+		if sharedFetchLimited(ctx) {
+			if throttled, err := s.waitFetch(ctx, s.limiter, limitShared); throttled != nil || err != nil {
+				return allowedSet{}, throttled, err
+			}
 		}
 		return s.fetchAllowed(ctx, cluster, auth, cookie)
 	})

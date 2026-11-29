@@ -284,13 +284,28 @@ func (s *Service) trackNamespaceWatch(ctx context.Context, w *namespaceWatch) {
 // watch. A 401 or a 403 of the fetch gives the empty set, because the caller
 // then lost its last namespace or its credential. It reports false on a 429
 // and on an error, and the ticker then tries again on its next tick.
+//
+// The fetch skips the shared fetch limit. Other tokens can empty that limit
+// with fetches that the cache does not keep, and a merged watch ends when its
+// re-reads fail. The watch limits and the fetch limit of the caller still
+// bound these fetches.
 func (s *Service) trackedSet(ctx context.Context, cluster string, header http.Header) (allowedSet, bool) {
-	set, denied, err := s.allowed(ctx, cluster, header)
+	set, denied, err := s.allowed(context.WithValue(ctx, sharedFetchFreeKey{}, true), cluster, header)
 	if denied == nil {
 		return set, err == nil
 	}
 	_ = denied.Body.Close()
 	return allowedSet{}, denied.StatusCode == http.StatusUnauthorized || denied.StatusCode == http.StatusForbidden
+}
+
+// sharedFetchFreeKey marks the context of a fetch that skips the shared fetch
+// limit.
+type sharedFetchFreeKey struct{}
+
+// sharedFetchLimited reports whether a fetch in ctx waits for the shared
+// fetch limit.
+func sharedFetchLimited(ctx context.Context) bool {
+	return ctx.Value(sharedFetchFreeKey{}) == nil
 }
 
 // followAllowedSet brings the stream of w to set, and reports false once the

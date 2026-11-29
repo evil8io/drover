@@ -1165,6 +1165,63 @@ func TestMergedWatchStaysOpenAfterOneFailedReRead(t *testing.T) {
 	}
 }
 
+// emptySharedFetchLimit sets a shared fetch rate so low that the burst of one
+// token does not come back within a test. The first fetch of a test takes
+// that token.
+func emptySharedFetchLimit(cfg *Config) { cfg.FetchRate = 1e-6 }
+
+// TestTrackedSetSkipsTheSharedFetchLimit checks that the re-read of an open
+// watch does not wait for the shared fetch limit. Other tokens can empty that
+// limit with fetches that the cache does not keep, and a re-read that fails
+// ends a merged watch.
+func TestTrackedSetSkipsTheSharedFetchLimit(t *testing.T) {
+	t.Parallel()
+	h := newHarnessOpt(t, collectionUpstream(steveHandler("a"), errorStatus), withFanout, emptySharedFetchLimit)
+	if _, denied, err := h.svc.allowed(t.Context(), "c-1", otherCallerHeader()); denied != nil || err != nil {
+		t.Fatalf("first fetch: denied %v, error %v", denied, err)
+	}
+
+	set, ok := h.svc.trackedSet(t.Context(), "c-1", callerHeader())
+	if !ok || !slices.Equal(set.names, []string{"a"}) {
+		t.Errorf("re-read with an empty shared fetch limit = %v, %v, want the allowed set", set.names, ok)
+	}
+}
+
+// TestMergedWatchStaysOpenWhileTheSharedFetchLimitIsEmpty checks that a merged
+// watch keeps its re-reads, and stays open, while the shared fetch limit does
+// not have a token.
+func TestMergedWatchStaysOpenWhileTheSharedFetchLimitIsEmpty(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+
+	h := newHarnessOpt(t, collectionUpstream(steveHandler("a"), namespaceWatches(release, map[string][]string{"a": {podEvent("a")}})),
+		withFanout, shortTTL, emptySharedFetchLimit, func(cfg *Config) { cfg.staleAfter = 200 * time.Millisecond })
+
+	_, reader := startMergedWatch(t, h, podsPath+"?watch=true")
+	if got := nextEvent(t, reader); got != podEvent("a") {
+		t.Fatalf("event = %q, want %q", got, podEvent("a"))
+	}
+
+	lines := readLine(reader)
+	// A fetch stores its set with an expiry from the fake clock at its end,
+	// so the test advances the clock until the next fetch starts.
+	for range 3 {
+		before := h.upstream.countPath(stevePath)
+		if !waitFor(func() bool {
+			h.clock.advance(time.Minute)
+			return h.upstream.countPath(stevePath) > before || len(lines) > 0
+		}) {
+			t.Fatal("the ticker did not re-read the allowed set of the caller")
+		}
+	}
+	select {
+	case got := <-lines:
+		t.Fatalf("the stream gave %q with the error %v while the shared fetch limit was empty, want an open stream", got.line, got.err)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
 // unreadMergedWatch opens a cluster-wide watch through RoundTrip, without a
 // connection, and returns the answer. The body is a pipe that the test does
 // not read, so a write of the merge waits until the write timeout.
