@@ -25,6 +25,27 @@ const (
 	// own set.
 	defaultFanoutMaxWatchNamespaces = 50
 
+	// defaultFanoutMaxWatchConnections and
+	// defaultFanoutMaxWatchConnectionsPerCaller bound the upstream watch
+	// connections of all merged watches, for the service and for one caller.
+	// Each such connection costs memory without an event: the buffers and the
+	// goroutines of the transport and of the merge, and the receive buffer of
+	// the socket in the kernel. With a budget of 64 KiB per connection, the
+	// connections of the service take at most 64 MiB.
+	defaultFanoutMaxWatchConnections          = 1024
+	defaultFanoutMaxWatchConnectionsPerCaller = 256
+
+	// watchReceiveBuffer is the receive buffer of the socket of one upstream
+	// watch of a merge. Linux doubles the value for its own accounting. An
+	// upstream watch that waits for an event slot leaves the rest of its
+	// event in that buffer, so a small buffer bounds that memory.
+	watchReceiveBuffer = 16 << 10
+
+	// limitConnections and limitCallerConnections name the limit of the
+	// upstream watch connections that refuses a merged watch.
+	limitConnections       = "connections"
+	limitCallerConnections = "caller_connections"
+
 	// websocketGUID is the constant of RFC 6455. The accept value of a
 	// handshake is the SHA-1 of the key of the client and this value.
 	websocketGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -123,6 +144,9 @@ type watchMerge struct {
 	mu       sync.Mutex
 	bodies   []io.Closer
 	finished bool
+	// conns is the count of upstream watch connections that the merge holds
+	// in watchConns.
+	conns int
 
 	// watchList is true when the caller asked for the initial events. pending
 	// counts the upstream watches whose initial events did not end yet,
@@ -157,9 +181,11 @@ func (s *Service) mergedWatch(req *http.Request, target collectionTarget, set al
 		return s.tooManyWatches(req, start, result, limit)
 	}
 	handedOver := false
+	conns := 0
 	defer func() {
 		if !handedOver {
 			s.watches.release(slot)
+			s.watchConns.release(caller, conns)
 		}
 	}()
 	if len(names) > s.fanoutMaxWatchNamespaces {
@@ -169,6 +195,11 @@ func (s *Service) mergedWatch(req *http.Request, target collectionTarget, set al
 		s.logList(ctx, start, result)
 		return statusResponse(req, http.StatusForbidden, reasonForbidden, s.watchCapMessage(len(names)))
 	}
+	if limit := s.watchConns.reserve(caller, len(names)); limit != "" {
+		_ = denied.Body.Close()
+		return s.tooManyWatchConns(req, start, result, limit)
+	}
+	conns = len(names)
 
 	// A caller that may see no namespace gets a stream without an event, as
 	// the list path gives it a collection without an element. A cluster-scoped
@@ -217,6 +248,7 @@ func (s *Service) mergedWatch(req *http.Request, target collectionTarget, set al
 	_ = denied.Body.Close()
 
 	merge, resp := s.newMerge(req, target, slot)
+	merge.conns = conns
 	handedOver = true
 	merge.watchList = watchListRequested(req.URL.Query())
 	merge.pending = len(streams)
@@ -293,7 +325,7 @@ func (s *Service) openWatches(req *http.Request, target collectionTarget, names 
 // answer. It drains and closes any other answer, and returns its status, or 0
 // for a request that failed.
 func (s *Service) openWatch(ctx context.Context, out *http.Request, target collectionTarget, name string) (io.ReadCloser, int) {
-	resp, err := s.base.RoundTrip(out)
+	resp, err := s.watchBase.RoundTrip(out)
 	if err != nil {
 		s.logger.DebugContext(ctx, "the namespaced watch failed",
 			"cluster", target.cluster, "resource", target.resource, "namespace", name, "error", err.Error())
@@ -455,9 +487,11 @@ func (u *mergedUpgrade) Close() error {
 // An event in memory holds an event slot, from the read of the event until
 // its write ends. An idle upstream watch waits for the first byte of its next
 // event without a slot, and an upstream watch that waits for a slot leaves
-// the rest of its event on the connection. The memory of the events of all
-// merges thus depends on the slot limits and on maxMergedEventSize only, not
-// on the count of streams or namespaces.
+// the rest of its event on the connection. The event data of all merges thus
+// depends on the slot limits and on maxMergedEventSize only. Each upstream
+// connection also costs memory without an event, in the transport and in
+// the receive buffer of its socket, and watchConns bounds the count of these
+// connections.
 func (m *watchMerge) follow(ctx context.Context, stream upstreamWatch) {
 	src := bufio.NewReaderSize(stream.body, eventReadBuffer)
 	for {
@@ -920,11 +954,87 @@ func (m *watchMerge) finishOnEnd(ctx context.Context) {
 	m.finished = true
 	bodies := m.bodies
 	m.bodies = nil
+	conns := m.conns
+	m.conns = 0
 	m.mu.Unlock()
 	for _, body := range bodies {
 		_ = body.Close()
 	}
+	m.svc.watchConns.release(m.caller, conns)
 	m.cancel()
+}
+
+// reserveConns takes n more upstream watch connections for the merge. It
+// reports false when the merge ended, or when a limit refuses them.
+func (m *watchMerge) reserveConns(n int) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.finished || m.svc.watchConns.reserve(m.caller, n) != "" {
+		return false
+	}
+	m.conns += n
+	return true
+}
+
+// watchConns counts the upstream watch connections of all merged watches,
+// in total and per caller.
+type watchConns struct {
+	max       int
+	perCaller int
+
+	mu      sync.Mutex
+	total   int
+	callers map[string]int
+}
+
+func newWatchConns(maxConns, perCaller int) *watchConns {
+	return &watchConns{max: maxConns, perCaller: perCaller, callers: make(map[string]int)}
+}
+
+// reserve takes n connections for caller. It returns the limit that refuses
+// them, limitConnections or limitCallerConnections, or an empty string when
+// it took them.
+func (c *watchConns) reserve(caller string, n int) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case c.total+n > c.max:
+		return limitConnections
+	case c.callers[caller]+n > c.perCaller:
+		return limitCallerConnections
+	}
+	c.total += n
+	if n > 0 {
+		c.callers[caller] += n
+	}
+	return ""
+}
+
+// release returns n connections of caller.
+func (c *watchConns) release(caller string, n int) {
+	if n == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.total -= n
+	if c.callers[caller] -= n; c.callers[caller] <= 0 {
+		delete(c.callers, caller)
+	}
+}
+
+// tooManyWatchConns answers a merged watch that needs more upstream watch
+// connections than the service or the caller has left, as tooManyWatches
+// answers a watch above the watch limits.
+func (s *Service) tooManyWatchConns(req *http.Request, start time.Time, result listResult, limit string) *http.Response {
+	result.outcome, result.status = outcomeCapped, http.StatusServiceUnavailable
+	s.logList(req.Context(), start, result)
+	s.metrics.watchCapped(req.Context(), s.clusters.attribute(result.cluster), limit)
+	message := serviceName + ": the upstream watch connections of the merged watches are at the limit of " + strconv.Itoa(s.watchConns.max)
+	if limit == limitCallerConnections {
+		message = serviceName + ": the upstream watch connections of the merged watches of the caller are at the per-caller limit of " + strconv.Itoa(s.watchConns.perCaller)
+	}
+	return statusResponse(req, http.StatusServiceUnavailable, reasonUnavailable, message)
 }
 
 // readClientFrames reads the frames that the client sends on an upgraded
@@ -1108,6 +1218,11 @@ func (s *Service) trackAllowedSet(ctx context.Context, req *http.Request, target
 			merge.expire(s.watchCapMessage(count),
 				"ended a merged watch, because the allowed namespaces of the caller are above the fan-out watch limit",
 				"count", count, "limit", s.fanoutMaxWatchNamespaces)
+			return
+		}
+		if len(gained) > 0 && !merge.reserveConns(len(gained)) {
+			merge.expire(serviceName+": the upstream watch connections of the merged watches are at their limit",
+				"ended a merged watch, because the upstream watch connections are at their limit", "gained", len(gained))
 			return
 		}
 		for _, name := range gained {

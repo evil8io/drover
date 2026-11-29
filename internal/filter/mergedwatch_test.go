@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1227,7 +1229,14 @@ func TestMergedWatchStaysOpenWhileTheSharedFetchLimitIsEmpty(t *testing.T) {
 // not read, so a write of the merge waits until the write timeout.
 func unreadMergedWatch(t *testing.T, h *harness, header http.Header) *http.Response {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, h.upstream.server.URL+podsPath+"?watch=true", nil)
+	return unreadMergedWatchIn(t, t.Context(), h, header)
+}
+
+// unreadMergedWatchIn is unreadMergedWatch with the context of the request.
+// The end of that context ends the merge, as the end of the request does.
+func unreadMergedWatchIn(t *testing.T, ctx context.Context, h *harness, header http.Header) *http.Response {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.upstream.server.URL+podsPath+"?watch=true", nil)
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
@@ -1377,6 +1386,141 @@ func TestMergedWatchGetsAnEventSlotSoonWhileOtherCallersDoNotRead(t *testing.T) 
 		t.Fatal("the caller did not get its event while the other callers held every event slot")
 	}
 	wantLog(t, h, "ended a merged watch, because its client did not read an event in time", "timeout=100ms")
+}
+
+// TestMergedWatchAboveTheConnectionLimitsGets503 checks that a merged watch
+// that needs more upstream watch connections than the caller or the service
+// has left gets 503, as a watch above the watch limits gets it, and that the
+// end of a merged watch returns its connections.
+func TestMergedWatchAboveTheConnectionLimitsGets503(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		config func(*Config)
+		second http.Header
+		limit  string
+		text   string
+	}{
+		{"caller limit", func(cfg *Config) { cfg.FanoutMaxWatchConnectionsPerCaller = 3 }, callerHeader(),
+			limitCallerConnections, "per-caller limit of 3"},
+		{"service limit", func(cfg *Config) { cfg.FanoutMaxWatchConnections = 3 }, otherCallerHeader(),
+			limitConnections, "at the limit of 3"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			defer close(release)
+
+			metricReader := sdkmetric.NewManualReader()
+			h := newHarnessOpt(t, collectionUpstream(
+				steveHandler("a", "b"),
+				namespaceWatches(release, map[string][]string{"a": {podEvent("a")}, "b": {podEvent("b")}}),
+			), withFanout, recordingMeter(metricReader), test.config)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			unreadMergedWatchIn(t, ctx, h, callerHeader())
+			resp, body := h.do(t, h.request(t, http.MethodGet, podsPath+"?watch=true", nil, test.second))
+			if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), test.text) {
+				t.Fatalf("second merged watch = %d %q, want 503 with %q", resp.StatusCode, body, test.text)
+			}
+			wantRejected(t, metricReader, test.limit, 1)
+
+			cancel()
+			if !waitFor(func() bool {
+				h.svc.watchConns.mu.Lock()
+				defer h.svc.watchConns.mu.Unlock()
+				return h.svc.watchConns.total == 0
+			}) {
+				t.Fatal("the end of the first merged watch did not return its connections")
+			}
+			if got := watchStatus(t, h, podsPath+"?watch=true", test.second); got != http.StatusOK {
+				t.Errorf("merged watch after the end of the first = %d, want 200", got)
+			}
+		})
+	}
+}
+
+// TestMergedWatchEndsOnAGainAboveTheConnectionLimit checks that a gained
+// namespace above the connection limit of the caller ends the stream after
+// the ERROR event with the Status 410 Expired, so that the client lists again
+// and its next watch gets 503.
+func TestMergedWatchEndsOnAGainAboveTheConnectionLimit(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+
+	namespaces := newNamespaceSet(steveNamespace{name: "a"})
+	h := newHarnessOpt(t, collectionUpstream(
+		namespaces.handler(),
+		namespaceWatches(release, map[string][]string{"a": {podEvent("a")}, "b": {podEvent("b")}}),
+	), withFanout, shortTTL, func(cfg *Config) { cfg.FanoutMaxWatchConnectionsPerCaller = 1 })
+
+	_, reader := startMergedWatch(t, h, podsPath+"?watch=true")
+	if got := nextEvent(t, reader); got != podEvent("a") {
+		t.Fatalf("event = %q, want %q", got, podEvent("a"))
+	}
+	namespaces.set(steveNamespace{name: "a"}, steveNamespace{name: "b"})
+	h.clock.advance(time.Minute)
+	wantExpiredEvent(t, nextEvent(t, reader), "connections of the merged watches are at their limit")
+	wantCleanEnd(t, reader, "the stream stayed open after a gain above the connection limit")
+	if got := len(namespaceRecords(h.upstream, "b")); got != 0 {
+		t.Errorf("watch requests of namespace b = %d, want 0", got)
+	}
+}
+
+// TestMergedWatchUpstreamSocketsHaveASmallReceiveBuffer checks that the
+// sockets of the upstream watches of a merge have the small receive buffer,
+// and that the sockets of the other requests to the upstream keep the
+// default of the system.
+func TestMergedWatchUpstreamSocketsHaveASmallReceiveBuffer(t *testing.T) {
+	t.Parallel()
+	dial := setReceiveBuffer(watchReceiveBuffer)
+	if dial == nil {
+		t.Skip("the system does not set the receive buffer")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+	}()
+
+	receiveBuffer := func(dialer *net.Dialer) int {
+		conn, err := dialer.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		raw, err := conn.(*net.TCPConn).SyscallConn()
+		if err != nil {
+			t.Fatalf("raw connection: %v", err)
+		}
+		var size int
+		var sizeErr error
+		if err := raw.Control(func(fd uintptr) {
+			size, sizeErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
+		}); err != nil || sizeErr != nil {
+			t.Fatalf("read the receive buffer: %v %v", err, sizeErr)
+		}
+		return size
+	}
+	small := receiveBuffer(&net.Dialer{Control: dial})
+	other := receiveBuffer(&net.Dialer{})
+	// Linux reports twice the value that a socket sets.
+	if small > 2*watchReceiveBuffer {
+		t.Errorf("receive buffer of an upstream watch socket = %d, want at most %d", small, 2*watchReceiveBuffer)
+	}
+	if other <= small {
+		t.Errorf("receive buffer of another socket = %d, want more than %d", other, small)
+	}
 }
 
 // TestMergedWatchEndsOnAnEventAboveTheSizeLimit checks that an upstream event

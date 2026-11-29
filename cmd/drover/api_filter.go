@@ -39,6 +39,8 @@ type config struct {
 	fanoutMaxInflight  int
 	callerMaxInflight  int
 	fanoutWatchMaxNS   int
+	watchConns         int
+	callerWatchConns   int
 	maxWatches         int
 	callerMaxWatches   int
 	logLevel           slog.Level
@@ -86,14 +88,16 @@ func runAPIFilter(args []string) int {
 		FetchRate:          cfg.fetchRate,
 		FetchRatePerCaller: cfg.fetchRatePerCaller,
 
-		Fanout:                     cfg.fanout,
-		FanoutMaxNamespaces:        cfg.fanoutMaxNS,
-		FanoutConcurrency:          cfg.fanoutWorkers,
-		FanoutMaxInflight:          cfg.fanoutMaxInflight,
-		FanoutMaxInflightPerCaller: cfg.callerMaxInflight,
-		FanoutMaxWatchNamespaces:   cfg.fanoutWatchMaxNS,
-		MaxWatches:                 cfg.maxWatches,
-		MaxWatchesPerCaller:        cfg.callerMaxWatches,
+		Fanout:                             cfg.fanout,
+		FanoutMaxNamespaces:                cfg.fanoutMaxNS,
+		FanoutConcurrency:                  cfg.fanoutWorkers,
+		FanoutMaxInflight:                  cfg.fanoutMaxInflight,
+		FanoutMaxInflightPerCaller:         cfg.callerMaxInflight,
+		FanoutMaxWatchNamespaces:           cfg.fanoutWatchMaxNS,
+		FanoutMaxWatchConnections:          cfg.watchConns,
+		FanoutMaxWatchConnectionsPerCaller: cfg.callerWatchConns,
+		MaxWatches:                         cfg.maxWatches,
+		MaxWatchesPerCaller:                cfg.callerMaxWatches,
 
 		Logger: logger,
 	})
@@ -135,6 +139,8 @@ func runAPIFilter(args []string) int {
 		"fanout_max_inflight", cfg.fanoutMaxInflight,
 		"fanout_max_inflight_per_caller", cfg.callerMaxInflight,
 		"fanout_max_watch_namespaces", cfg.fanoutWatchMaxNS,
+		"fanout_max_watch_connections", cfg.watchConns,
+		"fanout_max_watch_connections_per_caller", cfg.callerWatchConns,
 		"max_watches", cfg.maxWatches,
 		"max_watches_per_caller", cfg.callerMaxWatches,
 		"shutdown_grace", cfg.shutdownGrace.String(),
@@ -186,6 +192,8 @@ func parseConfig(args []string, output io.Writer, getenv func(string) string) (c
 	flags.IntVar(&cfg.fanoutMaxInflight, "fanout-max-inflight", 64, "namespaced requests of all fan-outs and merged watch opens that run at a time")
 	flags.IntVar(&cfg.callerMaxInflight, "fanout-max-inflight-per-caller", 16, "part of fanout-max-inflight that the requests of one caller hold at a time")
 	flags.IntVar(&cfg.fanoutWatchMaxNS, "fanout-max-watch-namespaces", 50, "count of allowed namespaces above which a cluster-wide watch answers 403")
+	flags.IntVar(&cfg.watchConns, "fanout-max-watch-connections", 1024, "count of upstream watch connections of all cluster-wide watches above which a new cluster-wide watch answers 503")
+	flags.IntVar(&cfg.callerWatchConns, "fanout-max-watch-connections-per-caller", 256, "part of fanout-max-watch-connections that the cluster-wide watches of one caller hold")
 	flags.IntVar(&cfg.maxWatches, "max-watches", 1000, "count of open watch streams above which a new watch answers 503")
 	flags.IntVar(&cfg.callerMaxWatches, "max-watches-per-caller", 100, "count of open watch streams of one caller above which a new watch of that caller answers 503")
 	flags.StringVar(&logLevel, "log-level", "info", "debug, info, warn or error")
