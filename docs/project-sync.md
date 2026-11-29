@@ -127,7 +127,7 @@ Each item contains a note on whether the [drover chart](https://github.com/evil8
 
 **For service accounts**
 
-- More rights for the service user in each cluster. The user needs every verb on `namespaces`, and `create` on Rancher projects. The user also needs the rights to manage ServiceAccounts, RoleBindings, and ClusterRoleBindings. The user also needs `bind` on each role that project-sync binds. These roles are `admin`, `edit`, `view`, `create-ns`, and each role of `--bind-cluster-role` and `--bind-role`. With the chart, Helm adds these rights when `projectSync.serviceAccounts.enabled` is true.
+- More rights for the service user in each cluster. The user needs every verb on `namespaces`, and `create` on Rancher projects. The user also needs the rights to manage ServiceAccounts, RoleBindings, and ClusterRoleBindings. The user also needs `bind` on each role that project-sync binds. These roles are `admin`, `edit`, `view`, `create-ns`, and each role of `--bind-cluster-role` and `--bind-role`. With the chart, Helm adds these rights when `projectSync.serviceAccounts.enabled` is true. With these rights, the user can bind `admin` for the whole cluster. The drover-policies chart thus contains an admission policy that limits the writes of the user.
 - Rancher 2.9.0 or later. Without it, Rancher does not accept the tokens of the ServiceAccounts. The chart does not contain Rancher.
 - A `ClusterProxyConfig` with `enabled: true` for each cluster. With the chart, Kyverno creates it for each downstream cluster.
 - The [api-filter](api-filter.md), when the ServiceAccounts must list their namespaces. The api-filter is part of the chart.
@@ -146,7 +146,7 @@ Each item contains a note on whether the [drover chart](https://github.com/evil8
 - A JWT auth mount at `auth/jwt/<issuer>` for each issuer in that file, with the configuration of that issuer. With the chart, a Helm hook creates one mount for each entry of `global.broker.jwtIssuers`.
 - For AWS identities, an AWS auth mount at `auth/aws`. With the chart, a Helm hook creates it when `global.broker.aws.enabled` is true.
 - An ACL policy for project-sync that also includes the roles of those auth mounts. With the chart, the same Helm hook writes it.
-- A network path from the clients, for example CI runners, to OpenBao and to Rancher. With the chart, set `openbao.server.gateway.httpRoute` for the route to OpenBao. The chart does not contain the Gateway.
+- A network path from the clients, for example CI runners, to OpenBao and to Rancher. With the chart, set `global.broker.httpRoute` for the route to OpenBao. The chart does not contain the Gateway.
 
 The permission lists and the OpenBao policies are in [.claude/docs/project-sync.md](../.claude/docs/project-sync.md).
 

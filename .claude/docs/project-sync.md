@@ -27,15 +27,15 @@ With `--trust-file` as well, the service writes an OpenBao login role for each v
 3. The service needs an API token of that service user, in a Secret that the service mounts.
 4. With `--service-accounts`, the same service user also needs these rights in every cluster, and in the Rancher cluster through a `ClusterRoleTemplateBinding`:
    - every verb on `namespaces`, and `create` and `manage-namespaces` on `projects` of `management.cattle.io`. With these rights, the user has every rule of the Rancher ClusterRoles `<project>-namespaces-edit` and `<project>-namespaces-readonly`, so it can bind them without `bind`.
-   - `get`, `list`, `watch`, `create`, and `delete` on `serviceaccounts`.
-   - `get`, `list`, `watch`, `create`, `update`, and `delete` on `rolebindings` and `clusterrolebindings`.
-   - `bind` on the ClusterRoles `admin`, `edit`, `view`, and `create-ns`, with `resourceNames`. Do not grant `bind` on every ClusterRole, because that right is equal to the rights of a cluster admin.
+   - `get`, `list`, and `create` on `serviceaccounts`.
+   - `get`, `list`, `create`, `update`, and `delete` on `rolebindings` and `clusterrolebindings`.
+   - `bind` on the ClusterRoles `admin`, `edit`, `view`, and `create-ns`, with `resourceNames`. Do not grant `bind` on every ClusterRole, because that right is equal to the rights of a cluster admin. The API server checks `bind` against the role, not against the scope of the binding. With `bind` on `admin` and `create` on `clusterrolebindings`, the user can thus bind `admin` for the whole cluster, also to itself. An admission policy must limit the bindings that the user writes. With the chart, the policy `drover.project-sync-writes` of the drover-policies chart does this.
    - `bind` on each ClusterRole of `--bind-cluster-role`, and `bind` on each Role of `--bind-role`, with `resourceNames`. The API server allows the create of a binding only when the creator has `bind` on the role, or every rule of the role.
 
    Give the service its own service user. The API filter is on the request path of every tenant. The service user of the API filter needs only the rights for the namespace list.
 5. With `--openbao-address`, the same service user also needs these rights in every cluster, and in the Rancher cluster through a `ClusterRoleTemplateBinding`:
    - `create` on `serviceaccounts/token`, with the `resourceNames` `openbao`, `project-owner`, `project-member`, and `read-only`.
-   - `get`, `list`, `watch`, `create`, `update`, and `delete` on `roles`.
+   - `get`, `list`, `create`, and `update` on `roles`.
 
    With these rights and the `get` right on `serviceaccounts`, the user has every rule of the Role `drover-openbao`. The user can therefore create and bind that Role without `escalate` and without `bind`. The user also needs `get` on `settings` of `management.cattle.io`, to read the Rancher setting `cacerts`. The GlobalRole `user-base` includes this right.
 
