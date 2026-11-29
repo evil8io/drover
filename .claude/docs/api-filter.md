@@ -36,7 +36,7 @@ The service handles two request patterns from a Rancher kubeconfig. With `--fano
 
    A server-side table event has one row per namespace, and the event filter checks the name and the labels of each row. For a watch without a selector, the event filter is the only check. For a watch with a selector, the event filter is a second check after the selector.
 
-   The event filter reads each event of a chunked stream with a read buffer of 4 KiB, and it does not decode the labels or the annotations into memory. It keeps the bytes of an event only while the event can pass. It decides at the name of the namespace, and at the end of the metadata of the namespace. An event of a namespace that the caller cannot see thus costs at most 32 KiB of its start. An event that passes and is larger than 32 KiB takes an event slot of the merged watches, see Merged watch, until the client takes it. A client that does not take such an event within 30 s loses its stream.
+   The event filter reads each event with a read buffer of 4 KiB, and it does not decode the labels or the annotations into memory. It keeps the bytes of an event only while the event can pass. It decides at the name of the namespace, and at the end of the metadata of the namespace. An event of a namespace that the caller cannot see thus costs at most 32 KiB of its start. An event that passes and is larger than 32 KiB takes an event slot of the merged watches, see Merged watch, until the client takes it. A client that does not take such an event within 30 s loses its stream.
 
 A request is a watch when its `watch` parameter is present with a value other than `0` or `false`. The API server reads the parameter in the same way. The answer to a watch request is a stream over chunked HTTP, or over a websocket connection after a protocol switch. When Rancher grants a namespace to the caller after the start of the watch, the namespace becomes visible in one of three ways:
 
@@ -95,13 +95,13 @@ An upgraded stream gets a websocket close frame with status 1000 after the `ERRO
 
 On a websocket connection, the service gets the watch stream as RFC 6455 frames. The API server sends one event per text frame, as plain JSON, under every subprotocol, also under `base64.binary.k8s.io`. A proxy between the API server and the service can split the stream into messages at other points, or send base64 text. A message then contains a part of an event, several events, or the end of one event and the start of the next. The service therefore decides the form of each message separately. A message whose first byte after white space is `{` is plain JSON, and under `base64.binary.k8s.io` only, every other message is base64 text.
 
-The service assembles a text or a binary message from its continuation frames, and it decodes a base64 message with `base64.StdEncoding`. It appends the bytes to a stream buffer. It applies the event filter of the chunked path to each complete event in that buffer. It writes each event that passes as a new message of its own, with a newline after the event. That message has the opcode of the upstream message that contains the end of the event. It is base64 text only when that upstream message is base64 text.
+The service reads the payload of a text or a binary message, with its continuation frames, as a stream of bytes, and it decodes a base64 message on the way with `base64.StdEncoding`. The event filter of the chunked path reads that stream, with the same memory limits. A message thus does not have a size limit. An event of a namespace that the caller cannot see does not end the stream, also when it is above 1 MiB. It writes each event that passes as a new message of its own, with a newline after the event. That message has the opcode of the upstream message that contains the end of the event. It is base64 text only when that upstream message is base64 text.
 
 The service forwards a close, a ping, and a pong frame unchanged, also while a message is incomplete.
 
 The service does not offer a websocket extension in the upgrade, because it does not read a compressed payload. The service deletes `Sec-WebSocket-Extensions` from the privileged request, the request with the service token. When the 101 answer still contains an extension, the service ends the stream at once with a close frame. It counts that stream in `drover.filter.watches.rejected`.
 
-The service also ends the stream with a close frame when it cannot decode a message. It does the same when the buffer grows past 1 MiB without a complete event. In both cases, the position in the stream is lost. The service writes a `warn` line.
+The service also ends the stream with a close frame when it cannot decode a message, or when the stream has a value that is not JSON. In both cases, the position in the stream is lost. The service writes a `warn` line.
 
 **Review access**
 

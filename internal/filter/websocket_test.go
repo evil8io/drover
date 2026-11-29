@@ -629,18 +629,43 @@ func TestUpgradedWatchSwapLogsNoExtensionValue(t *testing.T) {
 	}
 }
 
-// TestUpgradeEndsAboveTheBufferBound checks that a stream that never
-// completes an event ends with a close frame once the buffer passes the bound.
-func TestUpgradeEndsAboveTheBufferBound(t *testing.T) {
+// TestUpgradeDropsALargeEventOfANamespaceThatTheCallerCannotSee checks that a
+// message with an event above 1 MiB of a namespace of another project, with
+// the project label of the caller, does not end the stream. The filter drops
+// that event, and the stream goes on with the next event, as plain JSON in a
+// text frame or as base64 text.
+func TestUpgradeDropsALargeEventOfANamespaceThatTheCallerCannotSee(t *testing.T) {
 	t.Parallel()
-	head := []byte(`{"type":"ADDED","object":{"metadata":{"name":"`)
-	pad := bytes.Repeat([]byte("x"), 400*1024)
-	source := wsStream("", append(head, pad...), pad, pad)
-	h, logs := newLoggedUpgradeHarness(t, bytes.NewReader(source), allowNames("a"), "")
+	large := []byte(largeEvent("other", "p-1", "c-1:p-2", 1100<<10) + "\n")
+	for _, subprotocol := range subprotocols {
+		t.Run(subprotocolName(subprotocol), func(t *testing.T) {
+			t.Parallel()
+			source := wsStream(subprotocol, eventLine("a"), large, eventLine("a"))
+			h, logs := newLoggedUpgradeHarness(t, bytes.NewReader(source), projectFilter("a"), subprotocol)
 
-	h.wantClosed(t)
-	if line := logs.String(); !strings.Contains(line, "without a complete event") {
-		t.Errorf("logs = %q, want the error of the buffer bound", line)
+			for range 2 {
+				if got := h.nextMessage(t, subprotocol); got != string(eventLine("a")) {
+					t.Fatalf("message = %.80q, want the event of a; log: %s", got, logs.String())
+				}
+			}
+		})
+	}
+}
+
+// TestUpgradePassesALargeEventOfTheCaller checks that an event above 1 MiB of
+// an allowed namespace reaches the caller as one message, with the event and
+// a newline.
+func TestUpgradePassesALargeEventOfTheCaller(t *testing.T) {
+	t.Parallel()
+	large := []byte(largeEvent("a", "", "", 1100<<10) + "\n")
+	for _, subprotocol := range subprotocols {
+		t.Run(subprotocolName(subprotocol), func(t *testing.T) {
+			t.Parallel()
+			h := newUpgradeHarness(t, bytes.NewReader(wsStream(subprotocol, large)), projectFilter("a"), testMetrics(t), subprotocol)
+			if got := h.nextMessage(t, subprotocol); got != string(large) {
+				t.Errorf("message has %d bytes, want the %d bytes of the event", len(got), len(large))
+			}
+		})
 	}
 }
 

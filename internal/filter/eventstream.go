@@ -29,13 +29,15 @@ var errLostEvent = errors.New("an event of a namespace of the caller is above th
 
 // eventScanner reads a stream of watch events with a fixed read buffer. It
 // skips a value byte by byte, so a long string does not need memory. keep,
-// when it is not nil, gets each byte that the scanner consumes.
+// when it is not nil, gets each byte that the scanner consumes. consumed is
+// the count of the bytes that it consumed.
 type eventScanner struct {
-	src  io.Reader
-	buf  []byte
-	r, w int
-	err  error
-	keep func([]byte) error
+	src      io.Reader
+	buf      []byte
+	r, w     int
+	err      error
+	keep     func([]byte) error
+	consumed int64
 }
 
 func newEventScanner(src io.Reader) *eventScanner {
@@ -58,6 +60,7 @@ func (s *eventScanner) fill() error {
 func (s *eventScanner) consume(n int) error {
 	part := s.buf[s.r : s.r+n]
 	s.r += n
+	s.consumed += int64(n)
 	if s.keep != nil && n > 0 {
 		return s.keep(part)
 	}
@@ -256,31 +259,36 @@ func (s *eventScanner) skipComposite() error {
 	}
 }
 
-// skipScalar consumes a number, true, false, or null.
+// skipScalar consumes a number, true, false, or null. A JSON number has at
+// most a few hundred bytes in a watch event, and a longer scalar is not JSON.
 func (s *eventScanner) skipScalar() error {
-	n := 0
+	var text []byte
 	for {
 		if err := s.fill(); err != nil {
-			if n > 0 && errors.Is(err, io.EOF) {
-				return nil
+			if len(text) == 0 || !errors.Is(err, io.EOF) {
+				return err
 			}
-			return err
+			break
 		}
 		i := s.r
 		for i < s.w && isScalarByte(s.buf[i]) {
 			i++
 		}
-		n += i - s.r
+		if len(text)+i-s.r > maxEventString {
+			return fmt.Errorf("%w: a scalar above %d bytes", errNotAnEvent, maxEventString)
+		}
+		text = append(text, s.buf[s.r:i]...)
 		if err := s.consume(i - s.r); err != nil {
 			return err
 		}
 		if s.r < s.w {
-			if n == 0 {
-				return fmt.Errorf("%w: %q", errNotAnEvent, s.buf[s.r])
-			}
-			return nil
+			break
 		}
 	}
+	if !jsontext.Value(text).IsValid() {
+		return fmt.Errorf("%w: %q", errNotAnEvent, text)
+	}
+	return nil
 }
 
 // isScalarByte reports whether c can be a byte of a JSON number or literal.

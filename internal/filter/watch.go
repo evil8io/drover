@@ -2,6 +2,7 @@ package filter
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -463,12 +464,12 @@ func expireOversizedEvent(ctx context.Context, relay *watchRelay, registry *watc
 	registry.end(relay.writer)
 }
 
-// writeEvent writes header, the blocks of one event that passes, and a
-// newline, to the stream of the client in one piece. A nil header writes the
-// event as a line of a chunked stream. An event with an event slot ends the
-// stream when the client does not take it within the event write timeout, so
-// that the slot comes back.
-func (r *watchRelay) writeEvent(registry *watchRegistry, slotted bool, header []byte, blocks [][]byte) error {
+// writeEvent writes the blocks of one event that passes, and a newline, to
+// the stream of the client in one piece. A nil form writes the event as a
+// line of a chunked stream, and any other form as one message of that form.
+// An event with an event slot ends the stream when the client does not take
+// it within the event write timeout, so that the slot comes back.
+func (r *watchRelay) writeEvent(registry *watchRegistry, slotted bool, form *messageForm, blocks [][]byte) error {
 	if slotted {
 		stall := time.AfterFunc(registry.eventWriteTimeout, func() { registry.end(r.writer) })
 		defer stall.Stop()
@@ -478,17 +479,33 @@ func (r *watchRelay) writeEvent(registry *watchRegistry, slotted bool, header []
 	} else {
 		blocks = append(blocks, []byte{'\n'})
 	}
+	size := 0
+	for _, block := range blocks {
+		size += len(block)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(header) > 0 {
-		if _, err := r.writer.Write(header); err != nil {
+	var out io.Writer = r.writer
+	var encoder io.WriteCloser
+	if form != nil {
+		if form.encoded {
+			size = base64.StdEncoding.EncodedLen(size)
+		}
+		if _, err := r.writer.Write(dataFrameHeader(form.opcode, size)); err != nil {
 			return err
+		}
+		if form.encoded {
+			encoder = base64.NewEncoder(base64.StdEncoding, r.writer)
+			out = encoder
 		}
 	}
 	for _, block := range blocks {
-		if _, err := r.writer.Write(block); err != nil {
+		if _, err := out.Write(block); err != nil {
 			return err
 		}
+	}
+	if encoder != nil {
+		return encoder.Close()
 	}
 	return nil
 }
