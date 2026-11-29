@@ -40,12 +40,17 @@ const (
 	initialEventsEndAnnotation = "k8s.io/initial-events-end"
 
 	// mergedWriteTimeout bounds one write of a merged stream to its client.
-	// Each upstream watch of a merge holds a decoded event until the client
-	// takes it. The merge returns its in-flight slots when the upstream
-	// answers, so the in-flight limit does not bound those events. Without
-	// this bound, a client that does not read keeps them in memory until the
-	// upstream watches end.
+	// A merge holds an event slot until its client takes the event. Without
+	// this bound, a client that does not read keeps its event slots until
+	// the upstream watches end.
 	mergedWriteTimeout = 30 * time.Second
+
+	// contendedMergedWriteTimeout bounds an event write while a merge waits
+	// for an event slot of the service. Without it, a few callers whose
+	// clients do not read hold every event slot of the service, and the
+	// events of every other caller wait for mergedWriteTimeout, again and
+	// again.
+	contendedMergedWriteTimeout = 3 * time.Second
 
 	// maxMergedEventSize is the largest event of an upstream watch that a
 	// merge reads. etcd refuses a request above 1.5 MiB by default, and
@@ -502,11 +507,54 @@ func (m *watchMerge) takeSlot() bool {
 	case <-m.ctx.Done():
 		return false
 	}
-	if m.ctx.Err() != nil || !m.svc.eventSlots.acquire(m.ctx, m.caller) {
+	contended := m.svc.contendedWriteTimeout
+	if m.ctx.Err() != nil || !m.svc.eventSlots.acquireWaiting(m.ctx, m.caller, contended/4, m.svc.eventWrites.stallOlder(contended)) {
 		<-m.turn
 		return false
 	}
 	return true
+}
+
+// eventWrites is the set of merges with an event write in progress, and the
+// start of each such write.
+type eventWrites struct {
+	mu     sync.Mutex
+	starts map[*watchMerge]time.Time
+}
+
+func newEventWrites() *eventWrites {
+	return &eventWrites{starts: make(map[*watchMerge]time.Time)}
+}
+
+func (w *eventWrites) begin(m *watchMerge) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.starts[m] = time.Now()
+}
+
+func (w *eventWrites) finish(m *watchMerge) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.starts, m)
+}
+
+// stallOlder returns the function that a merge calls while it waits for an
+// event slot of the service. The function ends each merge whose event write
+// is in progress for timeout or longer, so its slot comes back.
+func (w *eventWrites) stallOlder(timeout time.Duration) func() {
+	return func() {
+		w.mu.Lock()
+		var stalled []*watchMerge
+		for m, start := range w.starts {
+			if time.Since(start) >= timeout {
+				stalled = append(stalled, m)
+			}
+		}
+		w.mu.Unlock()
+		for _, m := range stalled {
+			go m.stall(timeout)
+		}
+	}
 }
 
 // returnSlot returns the event slot and the turn that takeSlot took.
@@ -772,6 +820,8 @@ func (m *watchMerge) writeEvent(event []byte) error {
 		start -= len(header)
 		copy(event[start:], header)
 	}
+	m.svc.eventWrites.begin(m)
+	defer m.svc.eventWrites.finish(m)
 	return m.writeRaw(event[start:end])
 }
 
@@ -793,19 +843,19 @@ func (m *watchMerge) write(raw json.RawMessage) error {
 func (m *watchMerge) writeRaw(p []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	timer := time.AfterFunc(m.svc.mergedWriteTimeout, m.stall)
+	timer := time.AfterFunc(m.svc.mergedWriteTimeout, func() { m.stall(m.svc.mergedWriteTimeout) })
 	defer timer.Stop()
 	_, err := m.writer.Write(p)
 	return err
 }
 
-// stall ends a merge whose client did not take a write in time. It closes the
-// pipe before it ends the merge, so the blocked write returns, and so an end
-// that waits for the lock of the merge goes on.
-func (m *watchMerge) stall() {
+// stall ends a merge whose client did not take a write within timeout. It
+// closes the pipe before it ends the merge, so the blocked write returns, and
+// so an end that waits for the lock of the merge goes on.
+func (m *watchMerge) stall(timeout time.Duration) {
 	_ = m.writer.CloseWithError(errStalledClient)
 	m.end("ended a merged watch, because its client did not read an event in time",
-		"timeout", m.svc.mergedWriteTimeout.String())
+		"timeout", timeout.String())
 }
 
 // hold keeps the body of one upstream watch, so the end of the merge closes it.

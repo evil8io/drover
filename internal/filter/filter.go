@@ -112,6 +112,8 @@ type Config struct {
 	eventSlots          int
 	eventSlotsPerCaller int
 	maxEventSize        int
+	// contendedWriteTimeout replaces contendedMergedWriteTimeout, for a test.
+	contendedWriteTimeout time.Duration
 }
 
 // Service proxies a Rancher server. It implements http.Handler.
@@ -139,9 +141,13 @@ type Service struct {
 	mergedWriteTimeout time.Duration
 	closeWait          time.Duration
 	// eventSlots bounds the events of all merged watches in memory, and
-	// maxEventSize bounds one such event.
-	eventSlots   *inflightSlots
-	maxEventSize int
+	// maxEventSize bounds one such event. eventWrites has the event writes in
+	// progress, which a merge that waits for an event slot of the service
+	// ends after contendedWriteTimeout.
+	eventSlots            *inflightSlots
+	maxEventSize          int
+	eventWrites           *eventWrites
+	contendedWriteTimeout time.Duration
 
 	draining atomic.Bool
 	watches  *watchRegistry
@@ -256,6 +262,10 @@ func New(cfg Config) (*Service, error) {
 	if maxEventSize <= 0 {
 		maxEventSize = maxMergedEventSize
 	}
+	contendedWriteTimeout := cfg.contendedWriteTimeout
+	if contendedWriteTimeout <= 0 {
+		contendedWriteTimeout = contendedMergedWriteTimeout
+	}
 	meterProvider := cfg.MeterProvider
 	if meterProvider == nil {
 		meterProvider = otel.GetMeterProvider()
@@ -296,6 +306,8 @@ func New(cfg Config) (*Service, error) {
 		closeWait:                closeWait,
 		eventSlots:               newInflightSlots(eventSlots, eventSlotsPerCaller),
 		maxEventSize:             maxEventSize,
+		eventWrites:              newEventWrites(),
+		contendedWriteTimeout:    contendedWriteTimeout,
 	}
 	svc.proxy = &httputil.ReverseProxy{
 		Rewrite:       svc.rewrite,

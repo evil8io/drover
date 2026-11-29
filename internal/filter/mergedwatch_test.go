@@ -1341,6 +1341,44 @@ func TestMergedWatchOfASecondCallerGetsItsEventsWhileTheFirstHoldsItsSlots(t *te
 	}
 }
 
+// TestMergedWatchGetsAnEventSlotSoonWhileOtherCallersDoNotRead checks that a
+// caller gets an event slot within the contended write limit, and not within
+// the full write limit, while the clients of other callers that do not read
+// hold every event slot of the service.
+func TestMergedWatchGetsAnEventSlotSoonWhileOtherCallersDoNotRead(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+
+	h := newHarnessOpt(t, collectionUpstream(
+		steveHandler("a"),
+		namespaceWatches(release, map[string][]string{"a": {podEvent("a")}}),
+	), withFanout, func(cfg *Config) {
+		cfg.eventSlots = 2
+		cfg.eventSlotsPerCaller = 1
+		cfg.contendedWriteTimeout = 100 * time.Millisecond
+	})
+
+	for _, token := range []string{"Bearer first", "Bearer second"} {
+		unreadMergedWatch(t, h, http.Header{"Authorization": []string{token}})
+	}
+	if !waitFor(func() bool { _, total := eventSlotsHeld(h.svc, ""); return total == 2 }) {
+		_, total := eventSlotsHeld(h.svc, "")
+		t.Fatalf("event slots of the service = %d, want 2", total)
+	}
+
+	_, reader := startMergedWatchWith(t, h, podsPath+"?watch=true", otherCallerHeader())
+	select {
+	case got := <-readLine(reader):
+		if got.line != podEvent("a") {
+			t.Errorf("event = %q, %v, want %q", got.line, got.err, podEvent("a"))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the caller did not get its event while the other callers held every event slot")
+	}
+	wantLog(t, h, "ended a merged watch, because its client did not read an event in time", "timeout=100ms")
+}
+
 // TestMergedWatchEndsOnAnEventAboveTheSizeLimit checks that an upstream event
 // above the size limit ends the stream after the ERROR event with the Status
 // 410 Expired, so that the client lists again.
