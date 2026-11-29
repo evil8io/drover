@@ -541,29 +541,57 @@ func TestRunReadsTheServiceAccountTokenPerRequest(t *testing.T) {
 	}
 }
 
-func TestRunConcurrentRunsLeaveAStoredToken(t *testing.T) {
-	t.Parallel()
+// runConcurrentRuns starts two runs that both read the Secret before either run
+// patches it. The gate of the Rancher fake and of the Kubernetes fake fixes
+// the order of the later requests. It returns the errors of both runs.
+func runConcurrentRuns(t *testing.T, loserFirst bool) (*fakeKube, *fakeRancher, []error) {
+	t.Helper()
 	rancher := newFakeRancher(t)
 	rancher.addToken("token-old", testDescription, 72*time.Hour, 48*time.Hour, true)
 	kube := newFakeKube(t, map[string]string{testKey: "token-old:token-oldkey"})
 
-	// Both runs read the Secret before either run patches it, and both runs
-	// have patched it before either run deletes a token.
+	wait := func(done <-chan struct{}) {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("the test waited 10 s for a request that did not arrive")
+		}
+	}
 	var reads, patches sync.WaitGroup
 	reads.Add(2)
 	patches.Add(2)
-	kube.gate = func(method string) {
-		var wg *sync.WaitGroup
+	winnerDone := make(chan struct{})
+	loserDone := make(chan struct{})
+	var winnerOnce, loserOnce sync.Once
+
+	kube.gate = func(method string, status int) {
 		switch method {
 		case http.MethodGet:
-			wg = &reads
+			reads.Done()
+			reads.Wait()
 		case http.MethodPatch:
-			wg = &patches
-		default:
-			return
+			patches.Done()
+			patches.Wait()
+			if status == http.StatusConflict && !loserFirst {
+				wait(winnerDone)
+			}
 		}
-		wg.Done()
-		wg.Wait()
+	}
+	// The first logout is the logout of the winner, because the loser ends its
+	// run after it deletes its token. The first delete is the delete of the
+	// loser when the winner waits for it before the list.
+	rancher.before = func(r *http.Request) {
+		if loserFirst && r.Method == http.MethodGet && r.URL.Path == tokensPath {
+			wait(loserDone)
+		}
+	}
+	rancher.after = func(r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Query().Get("action") == "logout":
+			winnerOnce.Do(func() { close(winnerDone) })
+		case r.Method == http.MethodDelete:
+			loserOnce.Do(func() { close(loserDone) })
+		}
 	}
 
 	errs := make(chan error, 2)
@@ -571,14 +599,33 @@ func TestRunConcurrentRunsLeaveAStoredToken(t *testing.T) {
 		h := newHarness(t, kube, rancher)
 		go func() { errs <- h.run() }()
 	}
-	for range 2 {
-		if err := <-errs; err != nil {
-			t.Errorf("Run: %v", err)
-		}
-	}
+	return kube, rancher, []error{<-errs, <-errs}
+}
 
-	stored := tokenName(kube.value(testKey))
-	if !slices.Contains(rancher.names(), stored) {
-		t.Errorf("the Secret has the token %q, and Rancher has only %v", stored, rancher.names())
+func TestRunConcurrentRunsLeaveAStoredToken(t *testing.T) {
+	t.Parallel()
+	for name, loserFirst := range map[string]bool{
+		"the loser deletes its token before the prune of the winner": true,
+		"the winner finishes before the loser deletes its token":     false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kube, rancher, errs := runConcurrentRuns(t, loserFirst)
+			for _, err := range errs {
+				if err != nil {
+					t.Errorf("Run: %v", err)
+				}
+			}
+			stored := tokenName(kube.value(testKey))
+			derived := []string{}
+			for _, name := range rancher.names() {
+				if strings.HasPrefix(name, "token-derived") {
+					derived = append(derived, name)
+				}
+			}
+			if !slices.Equal(derived, []string{stored}) {
+				t.Errorf("the Secret has the token %q, and Rancher has the new tokens %v", stored, derived)
+			}
+		})
 	}
 }

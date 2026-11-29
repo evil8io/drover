@@ -142,6 +142,11 @@ type fakeRancher struct {
 	counter       int
 	now           time.Time
 	redirectLogin bool
+	// before runs before the server handles a request, without the lock. after
+	// runs after the server handled it, without the lock. The client gets the
+	// answer after after returns.
+	before func(r *http.Request)
+	after  func(r *http.Request)
 }
 
 func newFakeRancher(t *testing.T) *fakeRancher {
@@ -201,6 +206,16 @@ func (f *fakeRancher) secrets() []string {
 }
 
 func (f *fakeRancher) serve(w http.ResponseWriter, r *http.Request) {
+	if f.before != nil {
+		f.before(r)
+	}
+	f.handle(w, r)
+	if f.after != nil {
+		f.after(r)
+	}
+}
+
+func (f *fakeRancher) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -299,14 +314,15 @@ func (f *fakeRancher) serveCreate(w http.ResponseWriter, r *http.Request, body [
 }
 
 func (f *fakeRancher) serveList(w http.ResponseWriter, r *http.Request) {
-	if f.caller(r) == nil {
+	caller := f.caller(r)
+	if caller == nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	items := []map[string]any{}
 	for _, name := range slices.Sorted(maps.Keys(f.tokens)) {
 		token := f.tokens[name]
-		items = append(items, token.item(f.now, token.name == f.session && !token.isDerived))
+		items = append(items, token.item(f.now, token == caller && !token.isDerived))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"type":         "collection",
@@ -317,7 +333,8 @@ func (f *fakeRancher) serveList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeRancher) serveGet(w http.ResponseWriter, r *http.Request) {
-	if f.caller(r) == nil {
+	caller := f.caller(r)
+	if caller == nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -326,11 +343,12 @@ func (f *fakeRancher) serveGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	writeJSON(w, http.StatusOK, token.item(f.now, token.name == f.session && !token.isDerived))
+	writeJSON(w, http.StatusOK, token.item(f.now, token == caller && !token.isDerived))
 }
 
 func (f *fakeRancher) serveDelete(w http.ResponseWriter, r *http.Request) {
-	if f.caller(r) == nil {
+	caller := f.caller(r)
+	if caller == nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -340,7 +358,7 @@ func (f *fakeRancher) serveDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	if name == f.session && !token.isDerived {
+	if token == caller && !token.isDerived {
 		http.Error(w, "Cannot delete token for current session. Use logout instead", http.StatusBadRequest)
 		return
 	}
@@ -388,8 +406,9 @@ type fakeKube struct {
 	tokenFile string
 	afterGet  func()
 	// gate runs after the lock is released, with the method of the request that
-	// the server handled. The client gets the answer after the gate returns.
-	gate func(method string)
+	// and the status that the server answered with. The client gets the answer
+	// after the gate returns.
+	gate func(method string, status int)
 }
 
 func newFakeKube(t *testing.T, data map[string]string) *fakeKube {
@@ -454,10 +473,21 @@ func (k *fakeKube) passwordAnnotation(key string) string {
 }
 
 func (k *fakeKube) serve(w http.ResponseWriter, r *http.Request) {
-	k.handle(w, r)
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	k.handle(rec, r)
 	if k.gate != nil {
-		k.gate(r.Method)
+		k.gate(r.Method, rec.status)
 	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(status int) {
+	s.status = status
+	s.ResponseWriter.WriteHeader(status)
 }
 
 func (k *fakeKube) handle(w http.ResponseWriter, r *http.Request) {

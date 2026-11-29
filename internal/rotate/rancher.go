@@ -310,10 +310,14 @@ func (r *rotator) prune(ctx context.Context, created createdToken, secretName st
 
 // discard deletes the token that this run created and did not store. The session
 // token is the caller, because Rancher refuses a delete of the current token
-// of the caller.
+// of the caller. A failed delete is only a warning: the other run can already
+// have deleted this token and the session, and a token that stays is deleted by
+// a later rotation, or expires after its TTL.
 func (r *rotator) discard(ctx context.Context, created createdToken, s session) error {
 	if err := r.deleteToken(ctx, s.token, created.name); err != nil {
-		return err
+		r.logger.WarnContext(ctx, "could not delete the new token that the run did not store", "step", stepTokenPrune,
+			"outcome", outcomeFailed, "new_token", created.name, "error", err.Error())
+		return nil
 	}
 	r.logger.InfoContext(ctx, "deleted the new token that the run did not store", "step", stepTokenPrune,
 		"outcome", outcomeOK, "new_token", created.name)
