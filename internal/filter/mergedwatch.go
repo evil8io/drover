@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -37,7 +38,20 @@ const (
 	// initialEventsEndAnnotation marks the BOOKMARK event that ends the
 	// initial events of a watch-list.
 	initialEventsEndAnnotation = "k8s.io/initial-events-end"
+
+	// mergedWriteTimeout bounds one write of a merged stream to its client.
+	// Each upstream watch of a merge holds a decoded event until the client
+	// takes it. The merge returns its in-flight slots when the upstream
+	// answers, so the in-flight limit does not bound those events. Without
+	// this bound, a client that does not read keeps them in memory until the
+	// upstream watches end.
+	mergedWriteTimeout = 30 * time.Second
 )
+
+// errStalledClient ends the stream of a merged watch whose client did not
+// take a write within mergedWriteTimeout. The error, not a clean end, makes
+// the reverse proxy drop the connection.
+var errStalledClient = errors.New("the client of the merged watch did not read an event in time")
 
 // upstreamWatch is one open watch of one namespace.
 type upstreamWatch struct {
@@ -530,12 +544,25 @@ func (m *watchMerge) write(raw json.RawMessage) error {
 }
 
 // writeRaw writes bytes that are ready for the transport. Every upstream watch
-// writes into the same pipe, so the write takes the lock of the merge.
+// writes into the same pipe, so the write takes the lock of the merge. A
+// write that the client does not take within the write timeout ends the
+// stream through stall.
 func (m *watchMerge) writeRaw(p []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	timer := time.AfterFunc(m.svc.mergedWriteTimeout, m.stall)
+	defer timer.Stop()
 	_, err := m.writer.Write(p)
 	return err
+}
+
+// stall ends a merge whose client did not take a write in time. It closes the
+// pipe before it ends the merge, so the blocked write returns, and so an end
+// that waits for the lock of the merge goes on.
+func (m *watchMerge) stall() {
+	_ = m.writer.CloseWithError(errStalledClient)
+	m.end("ended a merged watch, because its client did not read an event in time",
+		"timeout", m.svc.mergedWriteTimeout.String())
 }
 
 // hold keeps the body of one upstream watch, so the end of the merge closes it.

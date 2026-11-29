@@ -101,6 +101,8 @@ type Config struct {
 	// staleAfter replaces the default bound on the age of the allowed set of
 	// a merged watch, for a test.
 	staleAfter time.Duration
+	// writeTimeout replaces mergedWriteTimeout, for a test.
+	writeTimeout time.Duration
 }
 
 // Service proxies a Rancher server. It implements http.Handler.
@@ -124,7 +126,8 @@ type Service struct {
 	fanoutMaxWatchNamespaces int
 	// staleAfter is the time without a successful re-read of the allowed set
 	// after which a merged watch ends.
-	staleAfter time.Duration
+	staleAfter         time.Duration
+	mergedWriteTimeout time.Duration
 
 	draining atomic.Bool
 	watches  *watchRegistry
@@ -219,6 +222,10 @@ func New(cfg Config) (*Service, error) {
 	if staleAfter <= 0 {
 		staleAfter = 2 * ttl
 	}
+	writeTimeout := cfg.writeTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = mergedWriteTimeout
+	}
 	meterProvider := cfg.MeterProvider
 	if meterProvider == nil {
 		meterProvider = otel.GetMeterProvider()
@@ -255,6 +262,7 @@ func New(cfg Config) (*Service, error) {
 		inflight:                 newInflightSlots(fanoutMaxInflight, fanoutMaxInflightPerCaller),
 		fanoutMaxWatchNamespaces: fanoutMaxWatchNamespaces,
 		staleAfter:               staleAfter,
+		mergedWriteTimeout:       writeTimeout,
 	}
 	svc.proxy = &httputil.ReverseProxy{
 		Rewrite:       svc.rewrite,

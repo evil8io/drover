@@ -1124,6 +1124,56 @@ func TestMergedWatchEndsWhenTheAllowedSetIsNotRead(t *testing.T) {
 	}
 }
 
+// TestMergedWatchEndsWhenItsClientDoesNotRead checks that the merge ends the
+// stream when its client does not take an event within the write timeout. It
+// also checks that the merge then closes its upstream watches, and that it
+// frees the watch slot. The test reads the answer of RoundTrip without a
+// connection. The body is a pipe, so a write waits until the test reads.
+func TestMergedWatchEndsWhenItsClientDoesNotRead(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+	closed := make(chan struct{})
+
+	h := newHarnessOpt(t, collectionUpstream(steveHandler("a"), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", jsonContentType)
+		w.WriteHeader(http.StatusOK)
+		writeWatchLines(w, []string{podEvent("a")})
+		select {
+		case <-r.Context().Done():
+			close(closed)
+		case <-release:
+		}
+	}), withFanout, func(cfg *Config) { cfg.writeTimeout = 50 * time.Millisecond })
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, h.upstream.server.URL+podsPath+"?watch=true", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Authorization", callerToken)
+	resp, err := h.svc.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the upstream watch stayed open while the client did not read")
+	}
+	wantLog(t, h, "ended a merged watch, because its client did not read an event in time", "timeout=50ms")
+	if !waitFor(func() bool { return h.svc.watches.reservedCount() == 0 }) {
+		t.Errorf("reserved slots after the end = %d, want 0", h.svc.watches.reservedCount())
+	}
+	if _, err := io.ReadAll(resp.Body); err == nil {
+		t.Error("the stream ended with a clean end, want an error that stops a proxy from reusing the connection")
+	}
+}
+
 // openWatchCount returns the value of drover.filter.watches.open.
 func openWatchCount(t *testing.T, reader *sdkmetric.ManualReader) int64 {
 	t.Helper()
