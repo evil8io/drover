@@ -10,7 +10,7 @@ The command runs once. In a run, the command does these steps:
 2. The command asks Rancher for the expiry time of the token. When the time until the token expires is longer than `--renew-before`, the token is valid. The command then ends the run and does not make a change.
 3. To get a new token, the command logs in to Rancher as the service user.
 4. The command uses the login session to create the new token.
-5. The command patches the Secret.
+5. The command patches the Secret. The patch contains the `resourceVersion` of the read in step 1. When another run changed the Secret after that read, the API server answers 409. The command then tries to delete the token that it created, and it does not delete the old tokens, because the Secret contains the token of the other run. When the delete fails, the command only logs a warning, because a later rotation deletes the token, or the token expires. The run ends with exit code 0, and the next run checks the token in the Secret.
 6. The command deletes the old tokens.
 7. The command logs out to end the session.
 
@@ -59,6 +59,8 @@ The command exits with one of these codes:
 | 1 | A step other than `logout` fails. The command also exits with code 1 when Rancher reduces the TTL to less than `--renew-before` plus 1 hour. The command also exits with code 1 when the token in the Secret is inside `--renew-before` and younger than 5 minutes. |
 | 2 | The command finds an error in the flags, in a file of `--credentials-dir`, in a CA file, or in the telemetry setup. |
 
+A hook Job and a CronJob run of the same pod template can run at the same moment, because `concurrencyPolicy: Forbid` does not cover the Job. With the `resourceVersion` in the patch, the API server accepts the write of only one of the two runs, and only that run deletes the older tokens.
+
 The command deletes only tokens with the `--description` value or with the description `<description> login`. A token with another description stays, for example a kubeconfig token of the service user.
 
 ## Permissions
@@ -78,6 +80,8 @@ The Secret must exist before the first run. The command reads the ServiceAccount
 ## Logging
 
 The command writes JSON logs to stderr. For each step that succeeds, the command writes at least one line with a `step` field and an `outcome` field. When the run fails, the last line contains an `error` field.
+
+After a 409 on the patch, the `secret_patch` step has the outcome `conflict`, and the command deletes its own new token without the list and the prune of the other tokens. When the delete fails, the command logs a warning with the step `token_prune` and the outcome `failed`, and the run does not fail.
 
 The `token_prune` line contains the field `secret_token`. The value of this field is the name of the token that the command read from the Secret and kept. When the command did not keep a token from the Secret, the value is an empty string. The command never logs a token, a token key, or the password.
 

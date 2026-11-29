@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -141,6 +142,11 @@ type fakeRancher struct {
 	counter       int
 	now           time.Time
 	redirectLogin bool
+	// before runs before the server handles a request, without the lock. after
+	// runs after the server handled it, without the lock. The client gets the
+	// answer after after returns.
+	before func(r *http.Request)
+	after  func(r *http.Request)
 }
 
 func newFakeRancher(t *testing.T) *fakeRancher {
@@ -200,6 +206,16 @@ func (f *fakeRancher) secrets() []string {
 }
 
 func (f *fakeRancher) serve(w http.ResponseWriter, r *http.Request) {
+	if f.before != nil {
+		f.before(r)
+	}
+	f.handle(w, r)
+	if f.after != nil {
+		f.after(r)
+	}
+}
+
+func (f *fakeRancher) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -298,14 +314,15 @@ func (f *fakeRancher) serveCreate(w http.ResponseWriter, r *http.Request, body [
 }
 
 func (f *fakeRancher) serveList(w http.ResponseWriter, r *http.Request) {
-	if f.caller(r) == nil {
+	caller := f.caller(r)
+	if caller == nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	items := []map[string]any{}
 	for _, name := range slices.Sorted(maps.Keys(f.tokens)) {
 		token := f.tokens[name]
-		items = append(items, token.item(f.now, token.name == f.session && !token.isDerived))
+		items = append(items, token.item(f.now, token == caller && !token.isDerived))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"type":         "collection",
@@ -316,7 +333,8 @@ func (f *fakeRancher) serveList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeRancher) serveGet(w http.ResponseWriter, r *http.Request) {
-	if f.caller(r) == nil {
+	caller := f.caller(r)
+	if caller == nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -325,11 +343,12 @@ func (f *fakeRancher) serveGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	writeJSON(w, http.StatusOK, token.item(f.now, token.name == f.session && !token.isDerived))
+	writeJSON(w, http.StatusOK, token.item(f.now, token == caller && !token.isDerived))
 }
 
 func (f *fakeRancher) serveDelete(w http.ResponseWriter, r *http.Request) {
-	if f.caller(r) == nil {
+	caller := f.caller(r)
+	if caller == nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -339,7 +358,7 @@ func (f *fakeRancher) serveDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	if name == f.session && !token.isDerived {
+	if token == caller && !token.isDerived {
 		http.Error(w, "Cannot delete token for current session. Use logout instead", http.StatusBadRequest)
 		return
 	}
@@ -368,6 +387,7 @@ type fakeSecret struct {
 	data        map[string]string
 	annotations map[string]string
 	missing     bool
+	version     int
 }
 
 func (s *fakeSecret) path() string {
@@ -385,6 +405,10 @@ type fakeKube struct {
 	password  *fakeSecret
 	tokenFile string
 	afterGet  func()
+	// gate runs after the lock is released, with the method of the request that
+	// and the status that the server answered with. The client gets the answer
+	// after the gate returns.
+	gate func(method string, status int)
 }
 
 func newFakeKube(t *testing.T, data map[string]string) *fakeKube {
@@ -449,6 +473,24 @@ func (k *fakeKube) passwordAnnotation(key string) string {
 }
 
 func (k *fakeKube) serve(w http.ResponseWriter, r *http.Request) {
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	k.handle(rec, r)
+	if k.gate != nil {
+		k.gate(r.Method, rec.status)
+	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(status int) {
+	s.status = status
+	s.ResponseWriter.WriteHeader(status)
+}
+
+func (k *fakeKube) handle(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -478,7 +520,8 @@ func (k *fakeKube) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		var patch struct {
 			Metadata struct {
-				Annotations map[string]string `json:"annotations"`
+				Annotations     map[string]string `json:"annotations"`
+				ResourceVersion string            `json:"resourceVersion"`
 			} `json:"metadata"`
 			StringData map[string]string `json:"stringData"`
 			Data       map[string]string `json:"data"`
@@ -487,6 +530,11 @@ func (k *fakeKube) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
+		if want := patch.Metadata.ResourceVersion; want != "" && want != strconv.Itoa(secret.version) {
+			http.Error(w, "conflict", http.StatusConflict)
+			return
+		}
+		secret.version++
 		maps.Copy(secret.annotations, patch.Metadata.Annotations)
 		maps.Copy(secret.data, patch.StringData)
 		for key, value := range patch.Data {
@@ -512,9 +560,10 @@ func (k *fakeKube) writeSecret(w http.ResponseWriter, secret *fakeSecret) {
 		"kind":       "Secret",
 		"apiVersion": "v1",
 		"metadata": map[string]any{
-			"name":        secret.name,
-			"namespace":   secret.namespace,
-			"annotations": secret.annotations,
+			"name":            secret.name,
+			"namespace":       secret.namespace,
+			"annotations":     secret.annotations,
+			"resourceVersion": strconv.Itoa(secret.version),
 		},
 		"data": encoded,
 	})

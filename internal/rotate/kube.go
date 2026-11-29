@@ -52,37 +52,44 @@ func (r *rotator) kubeToken() (string, error) {
 	return token, nil
 }
 
-// secretToken returns the token in the Secret. The result is empty when the key
-// is absent or empty.
-func (r *rotator) secretToken(ctx context.Context) (_ string, err error) {
+// secretToken returns the token in the Secret and the resourceVersion of the
+// Secret. The token is empty when the key is absent or empty.
+func (r *rotator) secretToken(ctx context.Context) (_, _ string, err error) {
 	ctx, end := r.step(ctx, stepSecretGet)
 	var outcome string
 	defer func() { end(outcome, err) }()
 
 	status, data, err := r.kubeDo(ctx, http.MethodGet, r.secretPath(), "", nil)
 	if err != nil {
-		return "", fmt.Errorf("read the Secret %s: %w", r.secretRef(), err)
+		return "", "", fmt.Errorf("read the Secret %s: %w", r.secretRef(), err)
 	}
 	switch status {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return "", fmt.Errorf("the Secret %s does not exist, and the install of drover creates it", r.secretRef())
+		return "", "", fmt.Errorf("the Secret %s does not exist, and the install of drover creates it", r.secretRef())
 	default:
-		return "", fmt.Errorf("read the Secret %s: status %d", r.secretRef(), status)
+		return "", "", fmt.Errorf("read the Secret %s: status %d", r.secretRef(), status)
 	}
 
 	var secret struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
 		Data map[string]string `json:"data"`
 	}
 	if err := json.Unmarshal(data, &secret); err != nil {
-		return "", fmt.Errorf("decode the Secret %s: %w", r.secretRef(), err)
+		return "", "", fmt.Errorf("decode the Secret %s: %w", r.secretRef(), err)
+	}
+
+	if secret.Metadata.ResourceVersion == "" {
+		return "", "", fmt.Errorf("the Secret %s has no resourceVersion", r.secretRef())
 	}
 
 	token := ""
 	if encoded := secret.Data[r.cfg.Key]; encoded != "" {
 		raw, decodeErr := base64.StdEncoding.DecodeString(encoded)
 		if decodeErr != nil {
-			return "", fmt.Errorf("decode the key %s of the Secret %s: %w", r.cfg.Key, r.secretRef(), decodeErr)
+			return "", "", fmt.Errorf("decode the key %s of the Secret %s: %w", r.cfg.Key, r.secretRef(), decodeErr)
 		}
 		token = strings.TrimSpace(string(raw))
 	}
@@ -92,21 +99,36 @@ func (r *rotator) secretToken(ctx context.Context) (_ string, err error) {
 		outcome = "present"
 	}
 	r.logger.InfoContext(ctx, "read the token Secret", "step", stepSecretGet, "outcome", outcome, "secret", r.secretRef())
-	return token, nil
+	return token, secret.Metadata.ResourceVersion, nil
 }
 
-func (r *rotator) patchSecret(ctx context.Context, token string) (err error) {
+// patchSecret writes the token into the Secret when the Secret still has the
+// resourceVersion of the read. The API server answers 409 for a merge patch
+// with a metadata.resourceVersion that is not the current one. The result
+// conflict is true after that answer, and the Secret is not changed.
+func (r *rotator) patchSecret(ctx context.Context, token, resourceVersion string) (conflict bool, err error) {
 	ctx, end := r.step(ctx, stepSecretPatch)
-	defer func() { end(outcomeOK, err) }()
+	outcome := outcomeOK
+	defer func() { end(outcome, err) }()
 
-	body := map[string]map[string]string{"stringData": {r.cfg.Key: token}}
+	body := map[string]map[string]string{
+		"metadata":   {"resourceVersion": resourceVersion},
+		"stringData": {r.cfg.Key: token},
+	}
 	status, _, err := r.kubeDo(ctx, http.MethodPatch, r.secretPath(), mergePatchType, body)
 	if err != nil {
-		return fmt.Errorf("patch the Secret %s: %w", r.secretRef(), err)
+		return false, fmt.Errorf("patch the Secret %s: %w", r.secretRef(), err)
 	}
-	if status != http.StatusOK {
-		return fmt.Errorf("patch the Secret %s: status %d", r.secretRef(), status)
+	switch status {
+	case http.StatusOK:
+	case http.StatusConflict:
+		outcome = outcomeConflict
+		r.logger.WarnContext(ctx, "another run changed the token Secret after the read", "step", stepSecretPatch,
+			"outcome", outcomeConflict, "secret", r.secretRef())
+		return true, nil
+	default:
+		return false, fmt.Errorf("patch the Secret %s: status %d", r.secretRef(), status)
 	}
 	r.logger.InfoContext(ctx, "patched the token Secret", "step", stepSecretPatch, "outcome", outcomeOK, "secret", r.secretRef())
-	return nil
+	return false, nil
 }

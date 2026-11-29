@@ -35,11 +35,12 @@ const (
 	stepTokenPrune   = "token_prune"
 	stepLogout       = "logout"
 
-	outcomeOK      = "ok"
-	outcomeValid   = "valid"
-	outcomeRotate  = "rotate"
-	outcomeClamped = "clamped"
-	outcomeFailed  = "failed"
+	outcomeOK       = "ok"
+	outcomeValid    = "valid"
+	outcomeRotate   = "rotate"
+	outcomeClamped  = "clamped"
+	outcomeFailed   = "failed"
+	outcomeConflict = "conflict"
 
 	// minRotateAge covers the delay until the kubelet updates a mounted Secret.
 	minRotateAge = 5 * time.Minute
@@ -150,7 +151,7 @@ func (r *rotator) check(ctx context.Context) error {
 // checkToken reads the token in the Secret, and renews it when the token is
 // not valid. It returns nil when the token in the Secret is still valid.
 func (r *rotator) checkToken(ctx context.Context) error {
-	current, err := r.secretToken(ctx)
+	current, version, err := r.secretToken(ctx)
 	if err != nil {
 		return err
 	}
@@ -163,7 +164,7 @@ func (r *rotator) checkToken(ctx context.Context) error {
 			return nil
 		}
 	}
-	return r.rotate(ctx, tokenName(current))
+	return r.rotate(ctx, tokenName(current), version)
 }
 
 func newRotator(cfg Config) (*rotator, error) {
@@ -269,7 +270,7 @@ func newRotator(cfg Config) (*rotator, error) {
 	return r, nil
 }
 
-func (r *rotator) rotate(ctx context.Context, secretName string) error {
+func (r *rotator) rotate(ctx context.Context, secretName, resourceVersion string) error {
 	session, err := r.login(ctx)
 	if err != nil {
 		return err
@@ -280,8 +281,14 @@ func (r *rotator) rotate(ctx context.Context, secretName string) error {
 	if err != nil {
 		return err
 	}
-	if err := r.patchSecret(ctx, created.value); err != nil {
+	conflict, err := r.patchSecret(ctx, created.value, resourceVersion)
+	if err != nil {
 		return err
+	}
+	if conflict {
+		// Another run wrote the Secret. Its token is in the Secret, and a
+		// delete of the older tokens could remove that token.
+		return r.discard(ctx, created, session)
 	}
 	pruneErr := r.prune(ctx, created, secretName, session)
 	return errors.Join(pruneErr, r.checkGrantedTTL(ctx, created.ttl))
