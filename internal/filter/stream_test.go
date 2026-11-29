@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1418,9 +1419,10 @@ func TestWatchWithoutSelectorDeletesALostNamespace(t *testing.T) {
 }
 
 // TestWatchDeletesEveryNamespaceWhenTheAllowedSetFetchIsDenied checks that the
-// ticker of a namespace watch takes a 401 or a 403 of the allowed-set fetch as
-// an empty allowed set, so the client gets the DELETED event of every
-// namespace. Any other failure keeps the stream as it is until the next tick.
+// ticker of a namespace watch takes a 403 of the allowed-set fetch as an empty
+// allowed set, so the client gets the DELETED event of every namespace. A 401
+// ends the stream, and any other failure keeps the stream as it is until the
+// next tick.
 func TestWatchDeletesEveryNamespaceWhenTheAllowedSetFetchIsDenied(t *testing.T) {
 	t.Parallel()
 	for _, test := range deniedFetches {
@@ -1447,10 +1449,120 @@ func TestWatchDeletesEveryNamespaceWhenTheAllowedSetFetchIsDenied(t *testing.T) 
 				wantNoEvent(t, reader)
 				return
 			}
+			if test.status == http.StatusUnauthorized {
+				wantEndWithoutEvent(t, reader)
+				return
+			}
 			if got := nextEvent(t, reader); got != deletedLine("a") {
 				t.Fatalf("event = %q, want the DELETED event %q", got, deletedLine("a"))
 			}
 		})
+	}
+}
+
+// wantEndWithoutEvent checks that the stream ends cleanly, without a further
+// event.
+func wantEndWithoutEvent(t *testing.T, reader *bufio.Reader) {
+	t.Helper()
+	select {
+	case got := <-readLine(reader):
+		if got.line != "" || !errors.Is(got.err, io.EOF) {
+			t.Fatalf("the stream gave the line %q with the error %v, want a clean end without an event", got.line, got.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stream stayed open")
+	}
+}
+
+// deletedToken answers Steve with steve until deleteToken runs, and with 401
+// after that, as Steve does for a deleted token.
+func deletedToken(steve http.HandlerFunc) (answer http.HandlerFunc, deleteToken func()) {
+	var deleted atomic.Bool
+	return func(w http.ResponseWriter, r *http.Request) {
+		if deleted.Load() {
+			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+			return
+		}
+		steve(w, r)
+	}, func() { deleted.Store(true) }
+}
+
+// TestWatchEndsWhenTheAllowedSetFetchAnswers401 checks that the ticker of a
+// namespace watch ends the stream, without an event, when the re-read gets
+// the 401 of a deleted token. The stream does not open a new upstream watch.
+func TestWatchEndsWhenTheAllowedSetFetchAnswers401(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name       string
+		namespaces []steveNamespace
+		projects   []string
+	}{
+		{"without a selector", []steveNamespace{{name: "a"}}, nil},
+		{"with a project selector", []steveNamespace{{name: "a", project: "p-1"}}, []string{"p-1"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			defer close(release)
+
+			steve, deleteToken := deletedToken(steveLabeledHandler(test.namespaces...))
+			h := newHarnessOpt(t, listUpstreamWithProjects(steve, projectsHandler(test.projects...), openWatch(release)), shortTTL)
+			h.upstream.setProjectNamespaces(test.namespaces...)
+
+			reader := startWatch(t, h)
+			deleteToken()
+			h.clock.advance(time.Minute)
+
+			wantEndWithoutEvent(t, reader)
+			wantLog(t, h, "ended a namespace watch, because the allowed-set fetch answered 401", "cluster=c-1")
+			if got := len(privilegedWatches(h.upstream)); got != 1 {
+				t.Errorf("privileged watches = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestWatchOfADeletedTokenFetchesOncePerTTL checks that the events of an open
+// watch without a selector cost one allowed-set fetch per cache TTL after the
+// token of the caller is deleted, not one fetch per event. The ticker does
+// not run inside the test, because the cache TTL of the ticker is 15 s.
+func TestWatchOfADeletedTokenFetchesOncePerTTL(t *testing.T) {
+	t.Parallel()
+	const events = 5
+	send := make(chan struct{})
+	steve, deleteToken := deletedToken(steveHandler("a"))
+	h := newHarness(t, listUpstream(steve, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", jsonContentType)
+		w.WriteHeader(http.StatusOK)
+		writeWatchLines(w, nil)
+		<-send
+		for i := range events {
+			_, _ = io.WriteString(w, namespaceLine(watchAdded, "other-"+strconv.Itoa(i), ""))
+		}
+	}))
+
+	resp, err := h.proxy.Client().Do(h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	deleteToken()
+	h.clock.advance(defaultCacheTTL)
+	before := h.upstream.countPath(stevePath)
+	close(send)
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read the stream: %v", err)
+	}
+	if len(body) != 0 {
+		t.Errorf("body = %q, want no event", body)
+	}
+	if got := h.upstream.countPath(stevePath) - before; got != 1 {
+		t.Errorf("Steve requests for %d events = %d, want 1", events, got)
 	}
 }
 

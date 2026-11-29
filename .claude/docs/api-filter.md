@@ -56,7 +56,7 @@ To see the rules that the service reads, run `kubectl auth can-i --list` with th
 
 The stream of a namespace watch stays open when the allowed set of the caller changes. Headlamp does not open a new watch after a clean end of a stream. After such an end, Headlamp does not update its view until the user reloads the view.
 
-The service re-reads the allowed set of the caller once per cache TTL, on a timer. The service reads the set from the cache of a plain list, so the service makes at most one more fetch per cache TTL for the re-reads. When the re-read gets a 429 error or another error, the service keeps the stream as it is until the next re-read. The service then compares the new names with the names of the stream, and it builds the selector again from the new set:
+The service re-reads the allowed set of the caller once per cache TTL, on a timer. The service reads the set from the cache of a plain list, so the service makes at most one more fetch per cache TTL for the re-reads. When the re-read gets a 429 error or another error, the service keeps the stream as it is until the next re-read. When the re-read gets a 401 error, the credential of the caller is not valid, for example because the token is deleted or expired. The service then ends the stream with a clean end, without an event, and the next request of the client gets the 401 error of Rancher. After every other re-read, the service compares the new names with the names of the stream, and it builds the selector again from the new set:
 
 1. For each name that the caller loses, the service sends a `DELETED` event with the object `{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"<name>"}}`, before any other change. The caller listed that name before, so the event does not contain new information for the caller. The event can come after the `DELETED` event of the upstream watch. A client accepts that second event without a problem. The service also sends this event in place of an upstream event that the event filter dropped.
 2. A watch that does not take an event of the service ends instead, as described in the list below. For such a watch with a project selector, the service first reads each lost namespace once with the service token. The upstream watch sends the `DELETED` event of a deleted namespace. It also sends that event for a namespace whose `field.cattle.io/projectId` label no longer matches the selector. The service therefore keeps the stream open when the read gets a 404 answer. It also keeps the stream open when the `field.cattle.io/projectId` label of the namespace does not match the selector.
@@ -76,7 +76,12 @@ The service ends the stream after an `ERROR` event in the cases below. The event
 - The request for the new upstream watch gets a status other than 200, or other than 101 on a websocket connection.
 - The caller does not have a free token for the new upstream watch.
 
-An upgraded stream gets a websocket close frame with status 1000 after the `ERROR` event, so the client reports a normal closure. A stream also ends when the service drains at shutdown, when its upstream watch ends, and when the client closes the connection.
+An upgraded stream gets a websocket close frame with status 1000 after the `ERROR` event, so the client reports a normal closure. A stream also ends in these cases:
+
+- The service drains at shutdown.
+- The re-read of the allowed set gets a 401 error. An upgraded stream then gets the close frame, without an `ERROR` event.
+- The upstream watch ends.
+- The client closes the connection.
 
 On a websocket connection, the service gets the watch stream as RFC 6455 frames. The API server sends one event per text frame, as plain JSON, under every subprotocol, also under `base64.binary.k8s.io`. A proxy between the API server and the service can split the stream into messages at other points, or send base64 text. A message then contains a part of an event, several events, or the end of one event and the start of the next. The service therefore decides the form of each message separately. A message whose first byte after white space is `{` is plain JSON, and under `base64.binary.k8s.io` only, every other message is base64 text.
 
@@ -304,7 +309,7 @@ The service writes an `info` line with `cluster`, `resource`, and `gained` when 
 
 The service writes an `info` line with `cluster`, `resource`, and `timeout` when it ends a merged watch because no re-read of the allowed set succeeded within `timeout`. It writes an `info` line with the same fields when it ends a merged watch because the client did not take an event within `timeout`. For a client that does not take an event, `timeout` is 30 s, or 3 s while all event slots are in use.
 
-The service writes an `info` line with `cluster`, `lost`, and `gained` when it gives a namespace watch a new upstream watch. The fields `lost` and `gained` are the counts of the changed names. The service writes an `info` line with `cluster` when it ends a namespace watch after the allowed set of the caller changes. That line has the field `error` when the new upstream watch failed.
+The service writes an `info` line with `cluster`, `lost`, and `gained` when it gives a namespace watch a new upstream watch. The fields `lost` and `gained` are the counts of the changed names. The service writes an `info` line with `cluster` when it ends a namespace watch after the allowed set of the caller changes. That line has the field `error` when the new upstream watch failed. The service also writes an `info` line with `cluster` when it ends a namespace watch because the re-read of the allowed set gets a 401 error.
 
 The service writes a `debug` line with `cluster`, `type`, and `namespace` for each `ADDED` or `DELETED` event that it writes itself. It writes a `debug` line with `cluster`, `namespace`, and `status` when it keeps a watch open on a lost namespace. This applies to a watch that takes no event of the service, when the upstream watch sent the `DELETED` event.
 
