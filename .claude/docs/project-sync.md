@@ -297,8 +297,14 @@ For every tenant project with a trusted account namespace, and for each project 
 
 The names are the same as the names of the earlier operator objects, so a client keeps its paths and policies. The service applies these rules:
 
-- The project watch writes the roles and the policies of a new or changed project within seconds, together with its ServiceAccounts and its Role `drover-openbao`. It does not read an object before it writes it. It skips an object that the service read or wrote in the last 10 minutes. The service thus does not send repeated OpenBao writes when many project events arrive in a short time.
+- The project watch writes the roles and the policies of a new or changed project within seconds, together with its ServiceAccounts and its Role `drover-openbao`. It reads each object before it writes it. It skips an object that the service read or wrote in the last 10 minutes. The service thus does not send repeated OpenBao requests when many project events arrive in a short time.
 - Each reconcile run lists the roles of every mount and the ACL policies. It creates a role or a policy that does not exist. At most once per 10 minutes, it reads a role or a policy that exists, and it corrects the object when it differs. When the service compares a policy, it ignores the white space around the text of the policy.
+- The service writes a role or a policy that exists only when the object belongs to the service. A cluster member can create a project whose name gives the name of an object of another writer, for example the project `grafana` and the policy `kubernetes-c-1-grafana-read-only`. An object belongs to the service in these cases:
+  - A policy has the text that the service writes for that cluster, project, and role. The text without `allowed_parameters` of earlier releases also counts.
+  - A role has the project role in `service_account_name`, and only the account namespace in `allowed_kubernetes_namespaces`. The account namespace name `drover-<project>` of earlier releases also counts.
+  - The service read or wrote the object before, since the start of the process. So the service corrects an object of its own that another writer changed.
+
+  For an object of another writer, the service writes the warning `the OpenBao role has another writer, so the service does not write it`, or the same line with `policy`, with the fields `cluster` and `name`. It counts an error. When the role of a project role has another writer, the service also does not write the policy of that project role, because that policy grants the credentials of the role. After a restart, the service treats an object of its own with a changed text as an object of another writer. To give such an object back to the service, delete it in OpenBao. The next reconcile run creates it again.
 - The reconcile run deletes the policies and the roles of a project that is deleted from the cluster. It does this only after it read the full project list, and after Rancher answers 404 for that project. The reason is that the project list of a reconcile run can be older than a new project. The service finds these objects from the role names in the mount of the cluster, and from the names of the ACL policies.
 - A policy name has the form `<prefix>-<cluster id>-<project>-<role>`. From such a name, the service takes as the cluster id the longest id of a cluster of the reconcile run that fits. It takes the rest, up to the role, as the project. The project must be a valid label value. The service thus also deletes a policy without a role, for example a policy that remains after a failed write. The service keeps a policy whose name does not have this form, and a policy of a cluster outside the run.
 - Before the service deletes a policy, it reads the policy. It deletes the policy only when the text is the text that the service writes for that cluster, project, and role. A text without `allowed_parameters` also counts, because earlier releases wrote that text. The service keeps a policy of another writer with a name of the same form. It also keeps a policy of a cluster outside the run whose id starts with the id of a cluster of the run and a dash.
@@ -436,7 +442,7 @@ When the trust document is not valid under a document rule, the status contains 
 | `InvalidJSON` | `the annotation value is not valid JSON` |
 | `InvalidDocument` | `the document is not an object with only a statements list of objects` |
 
-The last three reasons are reasons of the document. `MethodDisabled` is also the reason of a statement whose auth mount does not exist in OpenBao.
+The last three reasons are reasons of the document. `MethodDisabled` is also the reason of a statement whose auth mount does not exist in OpenBao. `WriteFailed` is also the reason of a statement whose project role does not have a role and a policy of the service in OpenBao, see [Rules of the service](#rules-of-the-service).
 
 ### Rules of the service
 
@@ -450,6 +456,7 @@ The last three reasons are reasons of the document. `MethodDisabled` is also the
   - The run checked the project, and the project still has the trust value of that check. Or the run and the project watch do not have the project, and Rancher answers 404 for it.
 
   The service keeps every other role. For the roles with another name form, it logs one debug line per run.
+- The service writes the login role of a statement only when the last check of the role and the ACL policy of its project role found no error. The reconcile run and the project watch do this check before the trust step, see [Mounts, roles, and policies](#mounts-roles-and-policies). Otherwise the statement gets the reason `WriteFailed`. After a failed request, the role of an earlier write stays. When the role or the policy belongs to another writer, the service deletes the role of an earlier write, because a token of that role gets the policy by its name.
 - The service skips a write of a role that it wrote with the same body in the last 10 minutes. The reconcile run always writes a role that is not in the list.
 - When an auth mount is missing, the service gives the statement the reason `MethodDisabled`, but it does not report an error. The service tries again at the next event or run.
 - When the trust annotation is absent or empty, the project does not have login roles. The service then removes the status annotation with a merge patch of `null`.
@@ -505,7 +512,7 @@ The `kind` attribute of `drover.sync.accounts.changes` is `project`, `namespace`
 
 The `outcome` attribute of `drover.sync.openbao.writes` is `ok`, `missing_mount`, or `error`. For a failed login, the service counts one `error` for each cluster that needed a write. For a successful write, the service writes the line `the OpenBao config is written`, with the fields `cluster` and `expires`.
 
-The `kind` attribute of `drover.sync.openbao.changes` is `mount`, `role`, `policy`, `jwt-role`, or `aws-role`. Its `action` attribute is `create`, `update`, `delete`, or `write`. The action `delete` of the kind `mount` is the delete of the mount of a removed cluster. The action `write` is a write by the project watch, which does not read the object first. For every change, the service writes the line `OpenBao object changed`.
+The `kind` attribute of `drover.sync.openbao.changes` is `mount`, `role`, `policy`, `jwt-role`, or `aws-role`. Its `action` attribute is `create`, `update`, `delete`, or `write`. The action `delete` of the kind `mount` is the delete of the mount of a removed cluster. The action `write` occurs only for `jwt-role` and `aws-role`. For every change, the service writes the line `OpenBao object changed`.
 
 For `jwt-role` and `aws-role`, the action `create` is a write of a login role that is not in the list of the reconcile run. The action `write` is a write with a changed body. A write of the same body after the 10-minute window is not a change. The service logs it at the debug level, and does not count it.
 

@@ -1025,6 +1025,104 @@ func TestReconcileCorrectsAChangedRoleAndPolicyAfterTheReadInterval(t *testing.T
 	}
 }
 
+// operatorObjects writes a policy and a role of another writer whose names
+// are the names of the service for the project grafana: the policy of
+// project-member, and the role of read-only.
+func operatorObjects(bao *fakeOpenBao) (string, map[string]any) {
+	text := "path \"secret/grafana/*\" {\n  capabilities = [\"read\"]\n}\n"
+	data := map[string]any{"service_account_name": "grafana", "allowed_kubernetes_namespaces": []any{"monitoring"}}
+	bao.addMount("kubernetes/c-1")
+	bao.setPolicy(policyNameOf("grafana", "project-member"), text)
+	bao.setRole(acctCluster, "grafana-read-only", data)
+	return text, data
+}
+
+// assertOperatorObjects checks that the objects of operatorObjects keep the
+// values of the other writer, that the service wrote no policy for the role
+// of the other writer, and that it wrote no login role for the policy of the
+// other writer.
+func assertOperatorObjects(t *testing.T, setup *openbaoSetup, text string, data map[string]any) {
+	t.Helper()
+	if got, _ := setup.bao.policy(policyNameOf("grafana", "project-member")); got != text {
+		t.Errorf("policy of project-member = %q, want the text of the other writer", got)
+	}
+	if got, _ := setup.bao.role(acctCluster, "grafana-read-only"); !reflect.DeepEqual(got, data) {
+		t.Errorf("role grafana-read-only = %v, want the role of the other writer", got)
+	}
+	if _, ok := setup.bao.policy(policyNameOf("grafana", "read-only")); ok {
+		t.Error("the service wrote the policy for the role of the other writer")
+	}
+	if _, ok := setup.bao.login(githubMount, "c-1_grafana_deploy"); ok {
+		t.Error("the service wrote a login role with the policy of the other writer")
+	}
+	for _, line := range []string{
+		`level=WARN msg="the OpenBao policy has another writer, so the service does not write it" cluster=c-1 name=kubernetes-c-1-grafana-project-member`,
+		`level=WARN msg="the OpenBao role has another writer, so the service does not write it" cluster=c-1 name=grafana-read-only`,
+	} {
+		if !strings.Contains(setup.logs.String(), line) {
+			t.Errorf("no line %s:\n%s", line, setup.logs.String())
+		}
+	}
+}
+
+func TestReconcileKeepsTheRoleAndPolicyOfAnotherWriter(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("grafana", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	text, data := operatorObjects(setup.bao)
+
+	setup.syncer.reconcile(context.Background())
+
+	assertOperatorObjects(t, setup, text, data)
+	if got, _ := setup.bao.policy(policyNameOf("grafana", "project-owner")); got != wantPolicyText("grafana", "project-owner") {
+		t.Errorf("policy of project-owner = %q, want the policy of the service", got)
+	}
+	status, _ := fake.projectAnnotation("grafana", trustStatusKey)
+	if want := `{"name":"deploy","ready":false,"reason":"WriteFailed"`; !strings.Contains(status, want) {
+		t.Errorf("status = %s, want %s", status, want)
+	}
+}
+
+func TestListProjectKeepsTheRoleAndPolicyOfAnotherWriter(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("grafana", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	text, data := operatorObjects(setup.bao)
+	markedProject(fake, "p-acct")
+	var space namespace
+	space.Metadata.Name, space.Metadata.UID = openbaoNamespace, "uid-bao"
+	space.Metadata.Annotations = map[string]string{projectAnnotation: acctCluster + ":p-acct"}
+	fake.addNamespace(space)
+	setup.syncer.setAccounts(acctCluster, accountState{projects: []string{"p-acct"}, openbao: "uid-bao"})
+	setup.syncer.setClusters(map[string]map[string]project{acctCluster: {}})
+
+	listTrustProject(t, setup, "grafana")
+
+	assertOperatorObjects(t, setup, text, data)
+}
+
+func TestReconcileUpdatesTheRoleAndPolicyOfAnEarlierRelease(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", nil)
+	setup := newOpenBaoSetup(t, fake)
+	setup.bao.addMount("kubernetes/c-1")
+	old := wantRoleData("p-alpha", "read-only")
+	old["allowed_kubernetes_namespaces"] = []any{"drover-p-alpha"}
+	old["token_max_ttl"] = float64(3600)
+	setup.bao.setRole(acctCluster, "p-alpha-read-only", old)
+	setup.bao.setPolicy(policyNameOf("p-alpha", "read-only"), legacyPolicyText("p-alpha", "read-only"))
+
+	setup.syncer.reconcile(context.Background())
+
+	assertCredentials(t, setup.bao, "p-alpha")
+	if logs := setup.logs.String(); !strings.Contains(logs, "errors=0") {
+		t.Errorf("the run has errors:\n%s", logs)
+	}
+}
+
 func TestReconcileDeletesTheRolesAndPoliciesOfAGoneProject(t *testing.T) {
 	t.Parallel()
 	fake := newAccountsFake(t)
@@ -1094,10 +1192,16 @@ func TestListProjectWritesTheRolesAndPoliciesOfANewProject(t *testing.T) {
 	listNewProject(t, setup, "uid-bao")
 
 	assertCredentials(t, setup.bao, "p-new")
-	for _, req := range setup.bao.all() {
-		if req.method == http.MethodGet {
-			t.Errorf("read %s in the watch path", req.path)
+	requests := setup.bao.all()
+	for _, role := range []string{"project-owner", "project-member", "read-only"} {
+		for _, path := range []string{"/v1/kubernetes/c-1/roles/p-new-" + role, "/v1/sys/policies/acl/" + policyNameOf("p-new", role)} {
+			if got := countRequests(requests, http.MethodGet, path); got != 1 {
+				t.Errorf("reads of %s in the watch path = %d, want 1 before the write", path, got)
+			}
 		}
+	}
+	if !strings.Contains(setup.logs.String(), `msg="OpenBao object changed" cluster=c-1 kind=policy action=create name=kubernetes-c-1-p-new-read-only`) {
+		t.Errorf("no create line for the policy:\n%s", setup.logs.String())
 	}
 	if got := fake.requestsOfPath(projectsPath); len(got) != 0 {
 		t.Errorf("project list requests = %d, want 0, because no reconcile run ran", len(got))

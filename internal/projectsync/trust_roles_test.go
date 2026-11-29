@@ -280,6 +280,64 @@ func TestListProjectDeletesTheLoginRoleOfARemovedStatement(t *testing.T) {
 	}
 }
 
+func TestListProjectWritesNoLoginRoleAfterAFailedPolicyWrite(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	setup.bao.addMount("kubernetes/c-1")
+	setup.bao.setPolicy(policyNameOf("p-alpha", "project-member"), "path \"*\" {\n  capabilities = [\"sudo\"]\n}\n")
+	setup.bao.fail("sys/policies/acl/"+policyNameOf("p-alpha", "project-member"), http.StatusInternalServerError)
+	markedProject(fake, "p-acct")
+	var space namespace
+	space.Metadata.Name, space.Metadata.UID = openbaoNamespace, "uid-bao"
+	space.Metadata.Annotations = map[string]string{projectAnnotation: acctCluster + ":p-acct"}
+	fake.addNamespace(space)
+	setup.syncer.setAccounts(acctCluster, accountState{projects: []string{"p-acct"}, openbao: "uid-bao"})
+	setup.syncer.setClusters(map[string]map[string]project{acctCluster: {}})
+
+	listTrustProject(t, setup, "p-alpha")
+
+	if _, ok := setup.bao.login(githubMount, "c-1_p-alpha_deploy"); ok {
+		t.Error("the service wrote the login role after a failed write of its policy")
+	}
+	status, _ := fake.projectAnnotation("p-alpha", trustStatusKey)
+	if want := `{"name":"deploy","ready":false,"reason":"WriteFailed"`; !strings.Contains(status, want) {
+		t.Errorf("status = %s, want %s", status, want)
+	}
+}
+
+// TestReconcileDeletesTheLoginRoleOfAPolicyOfAnotherWriter checks a policy of
+// the service that has the text of another writer after a restart. The
+// service keeps that text, and it deletes the login role that names the
+// policy.
+func TestReconcileDeletesTheLoginRoleOfAPolicyOfAnotherWriter(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	setup.syncer.reconcile(context.Background())
+	if _, ok := setup.bao.login(githubMount, "c-1_p-alpha_deploy"); !ok {
+		t.Fatal("the first run wrote no login role")
+	}
+
+	foreign := "path \"secret/*\" {\n  capabilities = [\"read\"]\n}\n"
+	setup.bao.setPolicy(policyNameOf("p-alpha", "project-member"), foreign)
+	w := setup.syncer.openbao
+	w.mu.Lock()
+	w.verified = make(map[string]map[string]time.Time)
+	w.credentials = make(map[string]map[string]error)
+	w.mu.Unlock()
+	setup.syncer.reconcile(context.Background())
+
+	if got, _ := setup.bao.policy(policyNameOf("p-alpha", "project-member")); got != foreign {
+		t.Errorf("policy = %q, want the text of the other writer", got)
+	}
+	if _, ok := setup.bao.login(githubMount, "c-1_p-alpha_deploy"); ok {
+		t.Error("the login role with the policy of the other writer stays")
+	}
+}
+
 // trustProjectFrame returns the Project object p-alpha of acctCluster with
 // annotations, as a project watch event has it.
 func trustProjectFrame(t *testing.T, annotations map[string]string) json.RawMessage {

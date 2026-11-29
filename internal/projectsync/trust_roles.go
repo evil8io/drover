@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -320,6 +321,18 @@ func (s *Syncer) keepLogin(ctx context.Context, run *trustRun, cluster, project 
 	key := run.rules.loginKey(cluster, project, statement)
 	if run.missing[key.mount] {
 		return notReady(statement.name, reasonMethodDisabled)
+	}
+	// A token of the login role gets the ACL policy of the project role by
+	// its name. After a failed check, the role of an earlier write stays, as
+	// after a failed write of the login role. After a conflict, the policy
+	// can have the text of another writer, so the role of an earlier write
+	// goes.
+	role, _ := accountRoleOf(statement.role)
+	if err := s.openbao.credentialsOf(cluster, s.openbao.policyName(cluster, project, role)); err != nil {
+		if !errors.Is(err, errOpenBaoConflict) {
+			want[key] = true
+		}
+		return notReady(statement.name, reasonWriteFailed)
 	}
 	ready := statementStatus{Name: statement.name, Ready: true, Login: &loginRef{Path: key.mount, Role: key.name}}
 

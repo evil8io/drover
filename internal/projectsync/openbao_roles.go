@@ -33,6 +33,14 @@ const (
 	credsParameters = "  allowed_parameters = {\n    \"kubernetes_namespace\" = []\n    \"ttl\" = []\n  }\n"
 )
 
+var (
+	// errOpenBaoConflict marks a role or a policy with a name of the service
+	// that another writer owns. The service does not write such an object.
+	errOpenBaoConflict = errors.New("the object has another writer")
+	// errNotChecked marks a project role whose role and policy no step checked.
+	errNotChecked = errors.New("the role and the policy are not checked")
+)
+
 // credentialRole is a role of the Kubernetes secrets engine. The service
 // writes every field that can widen or change a credential, so that a write
 // resets a changed role.
@@ -106,6 +114,17 @@ func (w *openbaoWriter) wantRole(cluster, project string, role accountRole) cred
 	}
 }
 
+// ownRole reports whether have is the role of project and role in cluster:
+// the ServiceAccount of the project role, in the account namespace only. A
+// flag or a release can change every other field. Releases before the
+// cluster id in the names used the account namespace drover-<project>.
+func ownRole(have credentialRole, cluster, project string, role accountRole) bool {
+	if have.ServiceAccountName != role.name || len(have.Namespaces) != 1 {
+		return false
+	}
+	return have.Namespaces[0] == accountNamespace(cluster, project) || have.Namespaces[0] == accountPrefix+project
+}
+
 func sameCredentialRole(have, want credentialRole) bool {
 	return have.ServiceAccountName == want.ServiceAccountName &&
 		slices.Equal(have.Namespaces, want.Namespaces) &&
@@ -143,6 +162,50 @@ func (w *openbaoWriter) keepVerified(cluster string, wanted map[string]bool) {
 			delete(w.verified[cluster], key)
 		}
 	}
+	for key := range w.credentials[cluster] {
+		if !wanted[key] {
+			delete(w.credentials[cluster], key)
+		}
+	}
+}
+
+// claim reports whether the service may write the object key of cluster,
+// which a read found with another text. own is true when the text is a text
+// of the service. An object that the service read or wrote before in this
+// process is also its own, so that the service corrects a changed object.
+func (w *openbaoWriter) claim(cluster, key string, own bool) bool {
+	if own {
+		return true
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, known := w.verified[cluster][key]
+	return known
+}
+
+// setCredentials stores the outcome of the last check of the role and the
+// policy of a project role, by the key of the policy. nil is a check without
+// an error.
+func (w *openbaoWriter) setCredentials(cluster, policy string, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.credentials[cluster] == nil {
+		w.credentials[cluster] = make(map[string]error)
+	}
+	w.credentials[cluster][policyKey(policy)] = err
+}
+
+// credentialsOf returns the outcome of the last check of the role and the
+// policy of a project role, by the name of the policy, and errNotChecked
+// without a check.
+func (w *openbaoWriter) credentialsOf(cluster, policy string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	err, ok := w.credentials[cluster][policyKey(policy)]
+	if !ok {
+		return errNotChecked
+	}
+	return err
 }
 
 func roleKey(name string) string   { return "role/" + name }
@@ -292,13 +355,31 @@ func (s *Syncer) keepOpenBaoCluster(ctx context.Context, token, cluster string, 
 		for _, role := range accountRoles {
 			name := roleName(project, role)
 			wanted[roleKey(name)] = true
-			if listed && !s.keepRole(ctx, cluster, name, w.wantRole(cluster, project, role), slices.Contains(roles, name)) {
-				errs++
-			}
 			policy := w.policyName(cluster, project, role)
 			wanted[policyKey(policy)] = true
-			if policies != nil && !s.keepPolicy(ctx, cluster, policy, w.policyText(cluster, project, role), policies[policy]) {
-				errs++
+			var roleErr, policyErr error
+			if listed {
+				if roleErr = s.keepRole(ctx, cluster, project, role, slices.Contains(roles, name)); roleErr != nil {
+					errs++
+					if missingMount(roleErr) {
+						s.openbaoObjectFailure(ctx, cluster, "role", "write", name, roleErr)
+					}
+				}
+			}
+			// The service policy would grant the credentials of the role of
+			// another writer.
+			if policies != nil && !errors.Is(roleErr, errOpenBaoConflict) {
+				if policyErr = s.keepPolicy(ctx, cluster, project, role, policies[policy]); policyErr != nil {
+					errs++
+					if missingMount(policyErr) {
+						s.openbaoObjectFailure(ctx, cluster, "policy", "write", policy, policyErr)
+					}
+				}
+			}
+			// A check of one object without an error does not prove the
+			// pair, so the outcome of the last full check stays.
+			if (listed && policies != nil) || roleErr != nil || policyErr != nil {
+				w.setCredentials(cluster, policy, errors.Join(roleErr, policyErr))
 			}
 		}
 	}
@@ -330,63 +411,76 @@ func (s *Syncer) keepOpenBaoCluster(ctx context.Context, token, cluster string, 
 	return errs
 }
 
-// keepRole creates the role name of cluster when the list did not have it,
-// and reads and corrects it when its last read or write is older than
-// openbaoVerifyAfter. It returns false on an error.
-func (s *Syncer) keepRole(ctx context.Context, cluster, name string, want credentialRole, exists bool) bool {
+// keepRole keeps the role of project and role in cluster. exists is false
+// when the list of the run does not have the role, and the service then
+// creates it without a read. See keepObject.
+func (s *Syncer) keepRole(ctx context.Context, cluster, project string, role accountRole, exists bool) error {
 	w := s.openbao
-	action := "create"
-	if exists {
-		if !w.verifyDue(cluster, roleKey(name)) {
-			return true
-		}
-		have, err := w.readRole(ctx, cluster, name)
-		if err != nil {
-			s.openbaoObjectFailure(ctx, cluster, "role", "read", name, err)
-			return false
-		}
-		if sameCredentialRole(have, want) {
-			w.markVerified(cluster, roleKey(name))
-			return true
-		}
-		action = "update"
-	}
-	if err := w.writeRole(ctx, cluster, name, want); err != nil {
-		s.openbaoObjectFailure(ctx, cluster, "role", "write", name, err)
-		return false
-	}
-	w.markVerified(cluster, roleKey(name))
-	s.openbaoChanged(ctx, cluster, "role", action, name)
-	return true
+	name, want := roleName(project, role), w.wantRole(cluster, project, role)
+	return s.keepObject(ctx, cluster, "role", name, roleKey(name), exists,
+		func() (bool, bool, error) {
+			have, err := w.readRole(ctx, cluster, name)
+			return sameCredentialRole(have, want), ownRole(have, cluster, project, role), err
+		},
+		func() error { return w.writeRole(ctx, cluster, name, want) })
 }
 
-// keepPolicy is keepRole for the ACL policy name. The compare ignores the
-// space around the text.
-func (s *Syncer) keepPolicy(ctx context.Context, cluster, name, text string, exists bool) bool {
+// keepPolicy is keepRole for the ACL policy of project and role in cluster.
+// The compare ignores the space around the text.
+func (s *Syncer) keepPolicy(ctx context.Context, cluster, project string, role accountRole, exists bool) error {
+	w := s.openbao
+	name, text := w.policyName(cluster, project, role), w.policyText(cluster, project, role)
+	return s.keepObject(ctx, cluster, "policy", name, policyKey(name), exists,
+		func() (bool, bool, error) {
+			have, err := w.readPolicy(ctx, name)
+			return strings.TrimSpace(have) == strings.TrimSpace(text), w.ownPolicy(have, cluster, project, role), err
+		},
+		func() error { return w.writePolicy(ctx, name, text) })
+}
+
+// keepObject keeps one role or policy of a project role. When exists is
+// true, it reads the object when its last read or write is older than
+// openbaoVerifyAfter. read returns whether the object is equal to the wanted
+// object, and whether its text is a text of the service. keepObject writes
+// the object when OpenBao does not have it, or when the object of the
+// service differs. A cluster member can create a project with the name of an
+// object of another writer, so keepObject does not write such an object. It
+// returns errOpenBaoConflict for it, and the error of a failed request. It
+// logs every failure but a write to a missing mount, which each caller logs.
+func (s *Syncer) keepObject(ctx context.Context, cluster, kind, name, key string, exists bool, read func() (bool, bool, error), write func() error) error {
 	w := s.openbao
 	action := "create"
 	if exists {
-		if !w.verifyDue(cluster, policyKey(name)) {
-			return true
+		if !w.verifyDue(cluster, key) {
+			return nil
 		}
-		have, err := w.readPolicy(ctx, name)
-		if err != nil {
-			s.openbaoObjectFailure(ctx, cluster, "policy", "read", name, err)
-			return false
+		same, own, err := read()
+		switch {
+		case hasOpenBaoStatus(err, http.StatusNotFound):
+		case err != nil:
+			s.openbaoObjectFailure(ctx, cluster, kind, "read", name, err)
+			return err
+		case same:
+			w.markVerified(cluster, key)
+			return nil
+		case !w.claim(cluster, key, own):
+			s.metrics.syncError(ctx)
+			s.logger.WarnContext(ctx, "the OpenBao "+kind+" has another writer, so the service does not write it",
+				"cluster", cluster, "name", name)
+			return errOpenBaoConflict
+		default:
+			action = "update"
 		}
-		if strings.TrimSpace(have) == strings.TrimSpace(text) {
-			w.markVerified(cluster, policyKey(name))
-			return true
-		}
-		action = "update"
 	}
-	if err := w.writePolicy(ctx, name, text); err != nil {
-		s.openbaoObjectFailure(ctx, cluster, "policy", "write", name, err)
-		return false
+	if err := write(); err != nil {
+		if !missingMount(err) {
+			s.openbaoObjectFailure(ctx, cluster, kind, "write", name, err)
+		}
+		return err
 	}
-	w.markVerified(cluster, policyKey(name))
-	s.openbaoChanged(ctx, cluster, "policy", action, name)
-	return true
+	w.markVerified(cluster, key)
+	s.openbaoChanged(ctx, cluster, kind, action, name)
+	return nil
 }
 
 // dropGoneCredentials deletes the role and the policy of every role name of
@@ -657,40 +751,27 @@ func (s *Syncer) dropGoneClusters(ctx context.Context, token string, names []str
 	return errs
 }
 
-// writeOpenBaoProject writes the roles and the policies of project name in
-// cluster, for the project watch. It writes without a read, and it skips an
-// object that the service read or wrote within openbaoVerifyAfter. On the
-// first failure it gives up, and the reconcile run repeats the work. A
-// missing mount also waits for the reconcile run, which creates it.
+// writeOpenBaoProject keeps the roles and the policies of project name in
+// cluster, for the project watch, with keepRole and keepPolicy. It reads each
+// object before a write, because the project list of the run does not have a
+// new project. It skips an object that the service read or wrote within
+// openbaoVerifyAfter. On the first failure it gives up, and the reconcile run
+// repeats the work. A missing mount also waits for the reconcile run, which
+// creates it.
 func (s *Syncer) writeOpenBaoProject(ctx context.Context, cluster, name string) {
 	w := s.openbao
 	for _, role := range accountRoles {
-		steps := []struct {
-			kind, name, key string
-			write           func() error
-		}{
-			{"role", roleName(name, role), roleKey(roleName(name, role)), func() error {
-				return w.writeRole(ctx, cluster, roleName(name, role), w.wantRole(cluster, name, role))
-			}},
-			{"policy", w.policyName(cluster, name, role), policyKey(w.policyName(cluster, name, role)), func() error {
-				return w.writePolicy(ctx, w.policyName(cluster, name, role), w.policyText(cluster, name, role))
-			}},
+		err := s.keepRole(ctx, cluster, name, role, true)
+		if err == nil {
+			err = s.keepPolicy(ctx, cluster, name, role, true)
 		}
-		for _, step := range steps {
-			if !w.verifyDue(cluster, step.key) {
-				continue
-			}
-			err := step.write()
-			if missingMount(err) {
-				s.logger.InfoContext(ctx, "the OpenBao mount does not exist yet", "cluster", cluster, "mount", w.mount(cluster))
-				return
-			}
-			if err != nil {
-				s.openbaoObjectFailure(ctx, cluster, step.kind, "write", step.name, err)
-				return
-			}
-			w.markVerified(cluster, step.key)
-			s.openbaoChanged(ctx, cluster, step.kind, "write", step.name)
+		w.setCredentials(cluster, w.policyName(cluster, name, role), err)
+		switch {
+		case missingMount(err):
+			s.logger.InfoContext(ctx, "the OpenBao mount does not exist yet", "cluster", cluster, "mount", w.mount(cluster))
+			return
+		case err != nil && !errors.Is(err, errOpenBaoConflict):
+			return
 		}
 	}
 }

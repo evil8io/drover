@@ -102,13 +102,16 @@ type openbaoWriter struct {
 	sessionUntil time.Time
 	retried      bool
 
-	// mu guards written, verified, and logins. verified has the time of the
-	// last read or write of each role and policy, by cluster and object key.
-	// logins has the last write of each login role.
-	mu       sync.Mutex
-	written  map[string]openbaoEntry
-	verified map[string]map[string]time.Time
-	logins   map[loginKey]loginWrite
+	// mu guards written, verified, credentials, and logins. verified has the
+	// time of the last read or write of each role and policy, by cluster and
+	// object key. credentials has the outcome of the last check of the role
+	// and the policy of each project role, by cluster and policy key. logins
+	// has the last write of each login role.
+	mu          sync.Mutex
+	written     map[string]openbaoEntry
+	verified    map[string]map[string]time.Time
+	credentials map[string]map[string]error
+	logins      map[loginKey]loginWrite
 }
 
 // openbaoEntry is the token and the Rancher CA of the last successful write of
@@ -182,6 +185,7 @@ func newOpenBaoWriter(cfg OpenBaoConfig, timeout time.Duration, userAgent string
 		now:              time.Now,
 		written:          make(map[string]openbaoEntry),
 		verified:         make(map[string]map[string]time.Time),
+		credentials:      make(map[string]map[string]error),
 	}, nil
 }
 
@@ -527,6 +531,9 @@ func (w *openbaoWriter) keep(names []string) {
 		return !slices.Contains(names, cluster)
 	})
 	maps.DeleteFunc(w.verified, func(cluster string, _ map[string]time.Time) bool {
+		return !slices.Contains(names, cluster)
+	})
+	maps.DeleteFunc(w.credentials, func(cluster string, _ map[string]error) bool {
 		return !slices.Contains(names, cluster)
 	})
 }

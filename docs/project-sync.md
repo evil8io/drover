@@ -52,6 +52,7 @@ With `--openbao-address`, project-sync configures the Kubernetes secrets engine 
 - OpenBao connects to a cluster through the Rancher proxy. For this connection, project-sync gives OpenBao a ServiceAccount token. project-sync replaces that token when half of its lifetime remains.
 - A credential is valid for 15 minutes by default. A client can request a maximum of 2 hours. The flags are `--openbao-credential-ttl` and `--openbao-credential-max-ttl`.
 - When a project or a cluster is removed from Rancher, project-sync removes its roles, its policies, and its mount from OpenBao.
+- project-sync does not overwrite a role or a policy of another writer that has the name of a role or a policy of a project. It writes a warning. The project role then does not get credentials or login roles.
 
 A client requests a token with this command:
 
