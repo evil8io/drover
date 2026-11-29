@@ -48,10 +48,12 @@ type rulesReview struct {
 // serviceAccountSubject reports whether auth is a bearer JWT of a Kubernetes
 // ServiceAccount: a token of three segments whose payload has a sub with the
 // ServiceAccount prefix, a namespace, and a name. It returns the subject. The
-// filter does not verify the token. The service learns from the rules review that the token authenticates,
-// but not that the subject is the user of the token. The
-// filter uses the subject to pick the leg of the allowed-set fetch, and after
-// the review as the user of the slot limits and of the log lines.
+// filter does not verify the token. The service learns from the rules review
+// that the token authenticates, but not that the subject is the user of the
+// token. The filter uses the subject to pick the leg of the allowed-set
+// fetch, and as the key of the fetch limits from the first fetch of the
+// token. After the review, the filter also uses it as the user of the slot
+// limits and of the log lines.
 func serviceAccountSubject(auth string) (string, bool) {
 	if len(auth) < len(bearerScheme) || !strings.EqualFold(auth[:len(bearerScheme)], bearerScheme) {
 		return "", false

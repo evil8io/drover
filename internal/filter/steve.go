@@ -436,6 +436,13 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 	key := cluster + "\n" + caller
 
 	set, resp, err := s.cache.do(ctx, key, func() (allowedSet, *http.Response, error) {
+		// A new ServiceAccount token takes the limits of the subject in its
+		// payload at once. A tenant can request new tokens of a ServiceAccount
+		// without a limit, and each new token otherwise has limits of its own.
+		subject, serviceAccount := serviceAccountSubject(auth)
+		if serviceAccount && s.callers.key(caller) == caller {
+			s.callers.bind(caller, slotCaller(cluster, allowedSet{user: subject}, header))
+		}
 		callerLimit := s.callers.get(caller)
 		// The caller limit runs first, so a throttled caller takes no shared token.
 		if throttled, err := s.waitFetch(ctx, callerLimit, limitCaller); throttled != nil || err != nil {
@@ -463,7 +470,6 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 		// user, also when their fetches fail. For a bound credential, the bind
 		// gives the slot, and we read the user after the fetch. A slow lookup
 		// then cannot make the fetch miss its deadline.
-		_, serviceAccount := serviceAccountSubject(auth)
 		lookupFirst := !serviceAccount && s.callers.key(caller) == caller
 		user := ""
 		if lookupFirst {

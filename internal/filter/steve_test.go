@@ -585,6 +585,48 @@ func TestAllowedSetFetchGivesItsRateTokensBackWithoutASlot(t *testing.T) {
 	}
 }
 
+// TestNewTokensOfOneServiceAccountShareTheFetchSlotsOfItsSubject checks that
+// the first fetches of new tokens of one ServiceAccount take at most
+// maxParallelFetchesPerCaller slots together. A tenant can request new tokens
+// of a ServiceAccount without a limit, so the filter takes the subject in the
+// payload of each token as the caller before the first fetch.
+func TestNewTokensOfOneServiceAccountShareTheFetchSlotsOfItsSubject(t *testing.T) {
+	t.Parallel()
+	const tokens = 4
+	arrived := make(chan struct{}, tokens)
+	release := make(chan struct{})
+	rules := rulesReviewHandler()
+	h := newHarness(t, rulesUpstream(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-release
+		rules(w, r)
+	}, namespaceListHandler))
+
+	errs := make(chan error, tokens)
+	for i := range tokens {
+		header := http.Header{"Authorization": []string{"Bearer " + fakeJWT(fmt.Sprintf(`{"sub":%q,"jti":"%d"}`, serviceAccountSubjectValue, i))}}
+		go func() {
+			_, _, err := h.svc.allowed(context.Background(), "c-1", header)
+			errs <- err
+		}()
+	}
+	for range maxParallelFetchesPerCaller {
+		<-arrived
+	}
+	select {
+	case <-arrived:
+		t.Errorf("a rules review started while the ServiceAccount had %d fetches open, want at most %d",
+			maxParallelFetchesPerCaller, maxParallelFetchesPerCaller)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	for range tokens {
+		if err := <-errs; err != nil {
+			t.Errorf("allowed: %v", err)
+		}
+	}
+}
+
 // TestAllowedSetFetchEndsAtTheDeadlineOfTheCaller checks that a fetch that
 // Steve does not answer ends at the deadline of the caller that starts it,
 // for example the budget of the deciding re-read of a merged watch, and not

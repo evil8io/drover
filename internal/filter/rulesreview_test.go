@@ -265,8 +265,8 @@ func TestListServiceAccountCachesDenial(t *testing.T) {
 
 // TestDeniedServiceAccountTokensShareTheLimitOfTheirSubject checks that the
 // tokens of one ServiceAccount whose rules do not contain a namespace take
-// one fetch limiter after their first fetch. A rate of 0.1 per second gives a
-// burst of 1, and one cache TTL later the limiter has one token again.
+// one fetch limiter, from their first fetch on. A rate of 0.1 per second
+// gives a burst of 1, and one cache TTL later the limiter has one token again.
 func TestDeniedServiceAccountTokensShareTheLimitOfTheirSubject(t *testing.T) {
 	t.Parallel()
 	h := newHarnessOpt(t, rulesUpstream(rulesReviewHandler(), namespaceListHandler), func(cfg *Config) {
@@ -288,8 +288,8 @@ func TestDeniedServiceAccountTokensShareTheLimitOfTheirSubject(t *testing.T) {
 		return count
 	}
 
-	if got := throttled(); got != 0 {
-		t.Fatalf("throttled first fetches = %d, want 0, each token takes its own limiter first", got)
+	if got := throttled(); got != len(tokens)-1 {
+		t.Fatalf("throttled first fetches = %d, want %d, the tokens share the limiter of their subject", got, len(tokens)-1)
 	}
 	h.clock.advance(defaultCacheTTL)
 	if got := throttled(); got != len(tokens)-1 {
