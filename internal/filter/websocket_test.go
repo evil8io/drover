@@ -544,6 +544,91 @@ func TestUpgradeEndsOnWebsocketExtension(t *testing.T) {
 	wantRejected(t, reader, "", 1)
 }
 
+// TestUpgradeLogsNoHeaderValueOfTheAnswer checks that the log lines of an
+// upgraded namespace watch do not contain the subprotocol or the extensions
+// of the 101 answer. A subprotocol can contain a bearer token. The log gets
+// whether the subprotocol is the base64 one, and the name of an extension
+// from a fixed set.
+func TestUpgradeLogsNoHeaderValueOfTheAnswer(t *testing.T) {
+	t.Parallel()
+	const secret = "c2VjcmV0LXRva2Vu"
+	for _, test := range []struct {
+		name        string
+		subprotocol string
+		extensions  string
+		want        string
+	}{
+		{"bearer subprotocol", "base64url.bearer.authorization.k8s.io." + secret, "", "base64=false"},
+		{"base64 subprotocol", base64Subprotocol, "", "base64=true"},
+		{"unknown extension", "", "x-" + secret + "; key=" + secret, "extension=other"},
+		{"deflate extension", "", "permessage-deflate; server_max_window_bits=" + secret, "extension=permessage-deflate"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			logs := &syncBuffer{}
+			logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			startUpgradeHarness(t, bytes.NewReader(wsStream("", eventLine("a"))), allowNames("a"), testMetrics(t),
+				test.subprotocol, test.extensions, logger)
+
+			if line := logs.String(); strings.Contains(line, secret) {
+				t.Errorf("logs = %q, want no header value of the answer", line)
+			}
+			if line := logs.String(); !strings.Contains(line, test.want) {
+				t.Errorf("logs = %q, want %s", line, test.want)
+			}
+		})
+	}
+}
+
+// TestUpgradedWatchSwapLogsNoExtensionValue checks that the log line of a
+// swap whose new upstream answers with a websocket extension does not contain
+// the value of the extension header.
+func TestUpgradedWatchSwapLogsNoExtensionValue(t *testing.T) {
+	t.Parallel()
+	const secret = "c2VjcmV0LXRva2Vu"
+
+	namespaces := newNamespaceSet()
+	h := newHarnessOpt(t, listUpstreamWithProjects(
+		namespaces.handler(),
+		newProjectSet("p-1").handler(),
+		func(w http.ResponseWriter, r *http.Request) {
+			conn, buffered, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			extension := ""
+			if r.URL.Query().Get("labelSelector") != matchNothing {
+				extension = extensionsHeader + ": x-" + secret + "; key=" + secret + "\r\n"
+			}
+			_, _ = buffered.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + extension + "\r\n")
+			_, _ = buffered.Write(wsTextMessage([]byte(bookmarkEvent)))
+			if err := buffered.Flush(); err != nil {
+				t.Errorf("write the upgrade response: %v", err)
+				return
+			}
+			_, _ = io.Copy(io.Discard, buffered)
+		},
+	), shortTTL)
+
+	resp, reader, _ := dialMergedWatch(t, h, listPath+"?watch=true", base64Subprotocol)
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	if got := frameEvent(t, nextFrame(t, reader)); got != bookmarkEvent {
+		t.Fatalf("event = %q, want the BOOKMARK event", got)
+	}
+
+	namespaces.set(steveNamespace{name: "a", project: "p-1"})
+	h.clock.advance(time.Minute)
+	wantExpiredEvent(t, frameEvent(t, nextFrame(t, reader)), "changed")
+	wantLog(t, h, "the swap of its upstream failed", "websocket extension other")
+	if logs := h.logs.String(); strings.Contains(logs, secret) {
+		t.Errorf("logs = %q, want no value of the extension header", logs)
+	}
+}
+
 // TestUpgradeEndsAboveTheBufferBound checks that a stream that never
 // completes an event ends with a close frame once the buffer passes the bound.
 func TestUpgradeEndsAboveTheBufferBound(t *testing.T) {

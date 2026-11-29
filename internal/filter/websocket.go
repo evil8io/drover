@@ -15,6 +15,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -112,7 +113,7 @@ func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(nam
 	subprotocol := resp.Header.Get("Sec-WebSocket-Protocol")
 	extensions := resp.Header.Get(extensionsHeader)
 	logger.DebugContext(ctx, "opened an upgraded namespace watch",
-		"cluster", cluster, "subprotocol", subprotocol, "extensions", extensions)
+		"cluster", cluster, "base64", subprotocol == base64Subprotocol)
 
 	reader, writer := io.Pipe()
 	registry.add(writer, true, slot)
@@ -129,7 +130,7 @@ func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(nam
 
 	if extensions != "" {
 		logger.ErrorContext(ctx, "ended an upgraded namespace watch, because the answer names a websocket extension",
-			"cluster", cluster, "extensions", extensions)
+			"cluster", cluster, "extension", extensionName(extensions))
 		metrics.watchRejected(ctx, cluster)
 		go func() {
 			defer end()
@@ -173,6 +174,22 @@ func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(nam
 	}()
 
 	return relay, nil
+}
+
+// deflateExtension is the websocket extension of RFC 7692.
+const deflateExtension = "permessage-deflate"
+
+// extensionName returns the name of the first websocket extension of value
+// for a log line: permessage-deflate, or other for every other extension. The
+// value is text of the upstream, and a log line gets a name of a fixed set
+// only.
+func extensionName(value string) string {
+	name, _, _ := strings.Cut(value, ",")
+	name, _, _ = strings.Cut(name, ";")
+	if strings.EqualFold(strings.TrimSpace(name), deflateExtension) {
+		return deflateExtension
+	}
+	return "other"
 }
 
 // websocketKey returns a new Sec-WebSocket-Key value, the base64 text of 16

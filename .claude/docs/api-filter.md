@@ -210,7 +210,7 @@ The service counts each watch against `--max-watches` and `--max-watches-per-cal
 
 After the end of a stream over a websocket connection, the service closes the connection of the client after 5 s, when the client does not close it first. A merged watch and a namespace watch do this alike. At the end of a stream, the reverse proxy half-closes the connection, and it then waits until the client closes it. The watch limits do not count the connection after the end of its stream. Without the close, a client can keep connections and their goroutines outside the watch limits.
 
-For `--max-watches-per-caller` and `--fanout-max-inflight-per-caller`, a caller is one Rancher user, the user in the SelfSubjectReview of the caller. A user with more than one token is one caller. A ServiceAccount is one caller per cluster. When the service cannot read the user, a caller is one credential.
+For `--max-watches-per-caller` and `--fanout-max-inflight-per-caller`, a caller is one Rancher user, the user in the SelfSubjectReview of the caller. A user with more than one token is one caller. A ServiceAccount is one caller per cluster, by the subject in the payload of its token. The service does not verify that subject, as Logging describes. When the service cannot read the user, a caller is one credential.
 
 The upstream is the Rancher Service inside the cluster, for example `http://rancher.cattle-system.svc`. The public hostname is not a valid upstream, because the Gateway or the Ingress routes the filtered paths on that hostname back to the service.
 
@@ -248,9 +248,17 @@ A Status body that the service writes for an error does not contain an internal 
 
 A log line for a review has the fields `cluster`, `outcome`, and `status`. The value of `outcome` is `passthrough`, `native`, `granted`, or `error`.
 
-Both kinds of log line have the field `user`, with the Rancher user id of the caller from a SelfSubjectReview. The field is present only when the service resolves that id. For a ServiceAccount caller, `user` is the subject of the token, for example `system:serviceaccount:<namespace>:<name>`. The API server verified that subject with the rules review. A metric attribute does not contain the user name, because a user name has an unbounded value set. When an attribute has an unbounded value set, the cardinality of the metric is unbounded.
+Both kinds of log line have the field `user`, with the Rancher user id of the caller from a SelfSubjectReview. The field is present only when the service resolves that id. For a ServiceAccount caller, `user` is the subject of the token, for example `system:serviceaccount:<namespace>:<name>`. The service reads that subject from the payload of the token, and it does not verify the subject. The rules review shows only that the token authenticates. The service also keys the watch slots and the in-flight slots of the caller on that subject. The difference has an effect only when another JWT authenticator of the cluster accepts a token whose `sub` claim starts with `system:serviceaccount:`. The caller of such a token then counts against the limits of that ServiceAccount, and its log lines contain the name of that ServiceAccount. A metric attribute does not contain the user name, because a user name has an unbounded value set. When an attribute has an unbounded value set, the cardinality of the metric is unbounded.
 
-The service never logs a token, a cookie, a header value, or a request body. It logs a namespace name at the `debug` level. At the `info` level, it logs a namespace name only in these cases:
+The service never logs a token, a cookie, a request body, or a header value outside a fixed set of names. Of a websocket handshake, it logs only these values:
+
+- whether the subprotocol of the answer to a namespace watch is `base64.binary.k8s.io`, in the field `base64` of a `debug` line,
+- the subprotocol of a merged watch, which is `binary.k8s.io`, `base64.binary.k8s.io`, or empty, at the `debug` level,
+- the name of the websocket extension of an answer to a namespace watch, `permessage-deflate` or `other`. The name is in the field `extension` of the `error` line for that extension, and in the field `error` of the line for a failed new upstream watch.
+
+The one exception is the `proxy error` line of the reverse proxy. When the upstream switches to another protocol than the request asks for, the field `error` of that line contains the `Upgrade` value of the request and of the answer.
+
+It logs a namespace name at the `debug` level. At the `info` level, it logs a namespace name only in these cases:
 
 - The service adds a namespace to a merged watch.
 - A merged watch ends because an upstream watch ended.

@@ -451,7 +451,7 @@ func (s *Service) swapNamespaceWatch(ctx context.Context, w *namespaceWatch, sel
 	}
 	if extensions := resp.Header.Get(extensionsHeader); w.relay.upgraded != nil && extensions != "" {
 		_ = resp.Body.Close()
-		return fmt.Errorf("the new upstream watch names the websocket extension %q", extensions)
+		return fmt.Errorf("the new upstream watch names the websocket extension %s", extensionName(extensions))
 	}
 	return w.relay.swap(resp)
 }
