@@ -151,6 +151,10 @@ type Syncer struct {
 	// the reconcile run and the worker write.
 	counts namespaceSets
 
+	// listSeq counts the starts of the namespace lists of the reconcile runs.
+	// The worker cache compares its entries with it.
+	listSeq atomic.Uint64
+
 	// selfMu guards self, the id of the service user.
 	selfMu sync.Mutex
 	self   string
@@ -565,6 +569,7 @@ func (s *Syncer) byCluster(ctx context.Context, projects []project) map[string]m
 // keeps the OpenBao objects, and nil otherwise.
 func (s *Syncer) syncCluster(ctx context.Context, token, cluster string, projects map[string]project, run *counters) *openbaoTarget {
 	s.counts.beginList(cluster)
+	listedAt := s.listSeq.Add(1)
 	items, err := s.namespaces(ctx, token, cluster, "")
 	if err != nil {
 		s.counts.endList(cluster)
@@ -603,7 +608,7 @@ func (s *Syncer) syncCluster(ctx context.Context, token, cluster string, project
 	s.writeCounts(ctx, token, cluster, projects, run)
 
 	if s.serviceAccounts {
-		return s.syncAccounts(ctx, token, cluster, projects, items, run)
+		return s.syncAccounts(ctx, token, cluster, projects, items, listedAt, run)
 	}
 	return nil
 }

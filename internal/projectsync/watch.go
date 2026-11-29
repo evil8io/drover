@@ -353,7 +353,7 @@ func (s *Syncer) readWatch(ctx context.Context, kind, cluster, path, selector, r
 func (s *Syncer) patchWorker(ctx context.Context, cluster string, watch *clusterWatch) {
 	ctx = withLimiter(ctx, watch.limiter)
 	names := make(map[string]string)
-	seen := make(map[string]string)
+	seen := newWorkerCache()
 	for {
 		item, ok := watch.patches.next(ctx)
 		if !ok {
