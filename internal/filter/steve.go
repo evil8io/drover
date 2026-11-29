@@ -23,10 +23,21 @@ import (
 )
 
 const (
-	steveTimeout    = 30 * time.Second
-	maxStevePages   = 100
-	maxSteveBody    = 32 << 20
+	steveTimeout  = 30 * time.Second
+	maxStevePages = 100
+	// maxStevePage is the largest page of a list that a fetch reads. A fetch
+	// decodes a page item by item, so this limit bounds the time of a fetch,
+	// not its memory.
+	maxStevePage = 32 << 20
+	// maxSteveBody is the largest answer, or item of a page, that a fetch
+	// holds in memory. A tenant sets the labels and the annotations of its
+	// namespaces, and thus the size of an item.
+	maxSteveBody    = 2 << 20
 	maxAllowedNames = 20000
+	// maxParallelFetches is the count of allowed-set fetches of all callers
+	// that run at the same time. With maxSteveBody, it bounds the memory of
+	// the fetches.
+	maxParallelFetches = 8
 
 	defaultMaxCacheEntries    = 1000
 	defaultFetchRate          = 50
@@ -35,9 +46,12 @@ const (
 
 	// limitShared and limitCaller name the limit that refuses a fetch or a
 	// watch slot: the limit of the service, or the limit of one caller.
-	limitShared  = "shared"
-	limitCaller  = "caller"
-	noCredential = "none"
+	// limitParallel names the limit of the fetches that run at the same
+	// time.
+	limitShared   = "shared"
+	limitCaller   = "caller"
+	limitParallel = "parallel"
+	noCredential  = "none"
 
 	projectsPath = "/v3/projects"
 	// projectLabel is the label of Rancher on a namespace of a project. Its
@@ -57,24 +71,126 @@ const (
 	maxKnownClusters = 1024
 )
 
-// steveCollection is the part of a Steve collection that the allowed set needs.
-type steveCollection struct {
-	Continue string `json:"continue"`
-	Data     []struct {
-		ID       string `json:"id"`
-		Metadata struct {
-			Name   string            `json:"name"`
-			Labels map[string]string `json:"labels"`
-		} `json:"metadata"`
-	} `json:"data"`
+// steveItem is the part of an item of a Steve namespace collection that the
+// allowed set needs.
+type steveItem struct {
+	ID       string `json:"id"`
+	Metadata struct {
+		Name   string            `json:"name"`
+		Labels map[string]string `json:"labels"`
+	} `json:"metadata"`
 }
 
-// projectCollection is the part of a Rancher project list that the allowed
-// set needs.
-type projectCollection struct {
-	Data []struct {
-		ID string `json:"id"`
-	} `json:"data"`
+// errPageTooLarge and errItemTooLarge mark a page of a list above
+// maxStevePage, and an item of it, or any other value, above maxSteveBody.
+// errTooManyNames marks an allowed set above maxAllowedNames.
+var (
+	errPageTooLarge = fmt.Errorf("a page is larger than %d bytes", maxStevePage)
+	errItemTooLarge = fmt.Errorf("an item is larger than %d bytes", maxSteveBody)
+	errTooManyNames = fmt.Errorf("allowed set has more than %d names", maxAllowedNames)
+)
+
+// boundedPage is the body of one list page under a json.Decoder. A read fails
+// once the page is larger than maxStevePage, or once the decoder holds
+// maxSteveBody bytes of the value that it decodes. The decoder reads only
+// when its buffer does not have the rest of that value, so the second limit
+// bounds the buffer of the decoder by the size of one item.
+type boundedPage struct {
+	body    io.Reader
+	decoder *json.Decoder
+	read    int64
+}
+
+// newPageDecoder returns a decoder of one list page from body.
+func newPageDecoder(body io.Reader) *json.Decoder {
+	page := &boundedPage{body: body}
+	page.decoder = json.NewDecoder(page)
+	return page.decoder
+}
+
+func (p *boundedPage) Read(buf []byte) (int, error) {
+	if p.read > maxStevePage {
+		return 0, errPageTooLarge
+	}
+	// InputOffset is the start of the value that the decoder decodes, so
+	// the bytes after it are the part of that value that the buffer holds.
+	room := maxSteveBody - (p.read - p.decoder.InputOffset())
+	if room <= 0 {
+		return 0, errItemTooLarge
+	}
+	room = min(room, maxStevePage+1-p.read)
+	if int64(len(buf)) > room {
+		buf = buf[:room]
+	}
+	n, err := p.body.Read(buf)
+	p.read += int64(n)
+	if p.read > maxStevePage {
+		return n, errPageTooLarge
+	}
+	return n, err
+}
+
+// decodePage decodes the JSON object of one list page with decoder. It calls
+// item for each element of the array under the key items, with the decoder
+// at that element. It decodes the value of each key in fields into its
+// target, and it skips every other key.
+func decodePage(decoder *json.Decoder, items string, fields map[string]any, item func(*json.Decoder) error) error {
+	if err := wantDelim(decoder, '{'); err != nil {
+		return err
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		key, _ := token.(string)
+		target, ok := fields[key]
+		switch {
+		case key == items:
+			err = decodeItems(decoder, item)
+		case ok:
+			err = decoder.Decode(target)
+		default:
+			var skipped json.RawMessage
+			err = decoder.Decode(&skipped)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	_, err := decoder.Token()
+	return err
+}
+
+// decodeItems calls item for each element of the array at decoder. A null
+// value has no element.
+func decodeItems(decoder *json.Decoder, item func(*json.Decoder) error) error {
+	token, err := decoder.Token()
+	if err != nil || token == nil {
+		return err
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return fmt.Errorf("the list has %v in place of an array", token)
+	}
+	for decoder.More() {
+		if err := item(decoder); err != nil {
+			return err
+		}
+	}
+	_, err = decoder.Token()
+	return err
+}
+
+// wantDelim reads the next token of decoder, and fails when it is not delim.
+func wantDelim(decoder *json.Decoder, delim json.Delim) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if got, ok := token.(json.Delim); !ok || got != delim {
+		return fmt.Errorf("the answer has %v in place of %v", token, delim)
+	}
+	return nil
 }
 
 // allowedSet is the cached view of one caller. It has the namespace names
@@ -143,6 +259,10 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 				return allowedSet{}, throttled, err
 			}
 		}
+		if throttled, err := s.takeFetchSlot(ctx); throttled != nil || err != nil {
+			return allowedSet{}, throttled, err
+		}
+		defer func() { <-s.fetchSlots }()
 		// The fetch runs to its end and fills the cache, also when the caller
 		// goes away. Otherwise a caller that cancels each request costs one
 		// fetch per request.
@@ -186,6 +306,31 @@ func (s *Service) waitFetch(ctx context.Context, l *limiter, limit string) (*htt
 	if limit == limitCaller {
 		message = serviceName + ": the fetch rate limit per caller has no free token"
 	}
+	return statusResponse(nil, http.StatusTooManyRequests, reasonThrottled, message), nil
+}
+
+// takeFetchSlot takes one of the slots of the fetches that run at the same
+// time. Each fetch can hold an item of maxSteveBody bytes, so without the
+// slots, a tenant with many tokens can start enough fetches to exceed the
+// memory of the service. It returns a 429 answer when no slot is free inside
+// fetchSlotWait. The caller gives the slot back to fetchSlots.
+func (s *Service) takeFetchSlot(ctx context.Context) (*http.Response, error) {
+	select {
+	case s.fetchSlots <- struct{}{}:
+		return nil, nil
+	default:
+	}
+	timer := time.NewTimer(s.fetchSlotWait)
+	defer timer.Stop()
+	select {
+	case s.fetchSlots <- struct{}{}:
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+	}
+	s.metrics.fetchThrottled(ctx, limitParallel)
+	message := serviceName + ": the parallel fetches of the allowed set are at the limit of " + strconv.Itoa(cap(s.fetchSlots))
 	return statusResponse(nil, http.StatusTooManyRequests, reasonThrottled, message), nil
 }
 
@@ -286,18 +431,13 @@ func allowedProjects(names []string, projectOf map[string]string, visible []stri
 	return slices.Sorted(maps.Keys(set))
 }
 
-// namespaceMetadataList is the part of a namespace list that
+// namespaceMetadata is the part of an item of a namespace list that
 // completeProjects reads.
-type namespaceMetadataList struct {
+type namespaceMetadata struct {
 	Metadata struct {
-		Continue string `json:"continue"`
+		Name   string            `json:"name"`
+		Labels map[string]string `json:"labels"`
 	} `json:"metadata"`
-	Items []struct {
-		Metadata struct {
-			Name   string            `json:"name"`
-			Labels map[string]string `json:"labels"`
-		} `json:"metadata"`
-	} `json:"items"`
 }
 
 // completeProjects returns the projects of candidates whose namespaces are
@@ -341,24 +481,31 @@ func (s *Service) completeProjects(ctx context.Context, cluster string, names, c
 			_ = resp.Body.Close()
 			return nil, fmt.Errorf("project namespace list request returned %s", resp.Status)
 		}
-		var list namespaceMetadataList
-		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, maxSteveBody)).Decode(&list)
+		var metadata struct {
+			Continue string `json:"continue"`
+		}
+		decoder := newPageDecoder(resp.Body)
+		decodeErr := decodePage(decoder, "items", map[string]any{"metadata": &metadata}, func(decoder *json.Decoder) error {
+			var item namespaceMetadata
+			if err := decoder.Decode(&item); err != nil {
+				return err
+			}
+			if _, found := slices.BinarySearch(names, item.Metadata.Name); !found {
+				partial[item.Metadata.Labels[projectLabel]] = struct{}{}
+			}
+			return nil
+		})
 		_ = resp.Body.Close()
 		if decodeErr != nil {
 			return nil, fmt.Errorf("project namespace list response: %w", decodeErr)
 		}
-		for _, item := range list.Items {
-			if _, found := slices.BinarySearch(names, item.Metadata.Name); !found {
-				partial[item.Metadata.Labels[projectLabel]] = struct{}{}
-			}
-		}
-		if list.Metadata.Continue == "" {
+		if metadata.Continue == "" {
 			return slices.DeleteFunc(slices.Clone(candidates), func(project string) bool {
 				_, ok := partial[project]
 				return ok
 			}), nil
 		}
-		next = list.Metadata.Continue
+		next = metadata.Continue
 	}
 	return nil, fmt.Errorf("project namespace list has more than %d pages", maxStevePages)
 }
@@ -427,34 +574,39 @@ func (s *Service) fetchNamespaceNames(ctx context.Context, cluster, auth, cookie
 			}
 		}
 
-		var collection steveCollection
-		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, maxSteveBody)).Decode(&collection)
-		_ = resp.Body.Close()
-		if decodeErr != nil {
-			if errors.Is(decodeErr, io.ErrUnexpectedEOF) {
-				return nil, nil, nil, fmt.Errorf("allowed set response is larger than %d bytes", maxSteveBody)
+		next := ""
+		decoder := newPageDecoder(resp.Body)
+		decodeErr := decodePage(decoder, "data", map[string]any{"continue": &next}, func(decoder *json.Decoder) error {
+			var item steveItem
+			if err := decoder.Decode(&item); err != nil {
+				return err
 			}
-			return nil, nil, nil, fmt.Errorf("allowed set response: %w", decodeErr)
-		}
-		for _, item := range collection.Data {
 			name := item.Metadata.Name
 			if name == "" {
 				name = item.ID
 			}
-			if name != "" {
-				names[name] = struct{}{}
-				if project := item.Metadata.Labels[projectLabel]; project != "" {
-					projectOf[name] = project
-				}
+			if name == "" {
+				return nil
 			}
-		}
-		if len(names) > maxAllowedNames {
-			return nil, nil, nil, fmt.Errorf("allowed set has more than %d names", maxAllowedNames)
-		}
-		if collection.Continue == "" {
+			names[name] = struct{}{}
+			if project := item.Metadata.Labels[projectLabel]; project != "" {
+				projectOf[name] = project
+			}
+			if len(names) > maxAllowedNames {
+				return errTooManyNames
+			}
+			return nil
+		})
+		_ = resp.Body.Close()
+		switch {
+		case errors.Is(decodeErr, errTooManyNames):
+			return nil, nil, nil, decodeErr
+		case decodeErr != nil:
+			return nil, nil, nil, fmt.Errorf("allowed set response: %w", decodeErr)
+		case next == "":
 			return slices.Sorted(maps.Keys(names)), projectOf, nil, nil
 		}
-		token = collection.Continue
+		token = next
 	}
 	return nil, nil, nil, fmt.Errorf("allowed set has more than %d pages", maxStevePages)
 }
@@ -508,20 +660,23 @@ func (s *Service) fetchProjectIDs(ctx context.Context, cluster, auth, cookie str
 		}
 	}
 
-	var collection projectCollection
-	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, maxSteveBody)).Decode(&collection)
-	_ = resp.Body.Close()
-	if decodeErr != nil {
-		if errors.Is(decodeErr, io.ErrUnexpectedEOF) {
-			return nil, nil, fmt.Errorf("project list response is larger than %d bytes", maxSteveBody)
+	ids := make(map[string]struct{})
+	decoder := newPageDecoder(resp.Body)
+	decodeErr := decodePage(decoder, "data", nil, func(decoder *json.Decoder) error {
+		var item struct {
+			ID string `json:"id"`
 		}
-		return nil, nil, fmt.Errorf("project list response: %w", decodeErr)
-	}
-	ids := make(map[string]struct{}, len(collection.Data))
-	for _, item := range collection.Data {
+		if err := decoder.Decode(&item); err != nil {
+			return err
+		}
 		if id, ok := strings.CutPrefix(item.ID, cluster+":"); ok && id != "" {
 			ids[id] = struct{}{}
 		}
+		return nil
+	})
+	_ = resp.Body.Close()
+	if decodeErr != nil {
+		return nil, nil, fmt.Errorf("project list response: %w", decodeErr)
 	}
 	return slices.Sorted(maps.Keys(ids)), nil, nil
 }

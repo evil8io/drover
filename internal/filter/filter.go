@@ -165,6 +165,11 @@ type Service struct {
 	draining atomic.Bool
 	watches  *watchRegistry
 	clusters *clusterSet
+
+	// fetchSlots has one element per allowed-set fetch that runs.
+	// fetchSlotWait is the longest wait of a fetch for a free slot.
+	fetchSlots    chan struct{}
+	fetchSlotWait time.Duration
 }
 
 // New returns a Service that proxies every request to the upstream. It answers
@@ -334,6 +339,9 @@ func New(cfg Config) (*Service, error) {
 		maxEventSize:             maxEventSize,
 		eventWrites:              newEventWrites(),
 		contendedWriteTimeout:    contendedWriteTimeout,
+
+		fetchSlots:    make(chan struct{}, maxParallelFetches),
+		fetchSlotWait: fetchWaitCap,
 	}
 	svc.proxy = &httputil.ReverseProxy{
 		Rewrite:       svc.rewrite,

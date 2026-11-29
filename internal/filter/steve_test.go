@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -342,6 +343,107 @@ func TestAllowedSetFetchCompletesAfterTheCallerCancels(t *testing.T) {
 	}
 	if got := h.upstream.countPath(stevePath); got != 1 {
 		t.Errorf("Steve requests = %d, want 1, the fetch of the canceled caller must fill the cache", got)
+	}
+}
+
+// TestAllowedSetFetchesRunUpToTheParallelLimit checks that the fetches of
+// more callers than maxParallelFetches do not reach Steve at the same time,
+// and that each fetch completes once a slot is free.
+func TestAllowedSetFetchesRunUpToTheParallelLimit(t *testing.T) {
+	t.Parallel()
+	const callers = maxParallelFetches + 4
+	var mu sync.Mutex
+	running, peak := 0, 0
+	arrived := make(chan struct{}, callers)
+	release := make(chan struct{})
+	h := newHarness(t, listUpstream(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		running++
+		peak = max(peak, running)
+		mu.Unlock()
+		arrived <- struct{}{}
+		<-release
+		mu.Lock()
+		running--
+		mu.Unlock()
+		steveHandler("a")(w, r)
+	}, namespaceListHandler))
+
+	statuses := make(chan int, callers)
+	for i := range callers {
+		request := h.request(t, http.MethodGet, listPath, nil, http.Header{"Authorization": []string{fmt.Sprintf("Bearer caller-%d", i)}})
+		go func() {
+			resp, err := h.proxy.Client().Do(request)
+			if err != nil {
+				t.Errorf("do request: %v", err)
+				statuses <- 0
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			statuses <- resp.StatusCode
+		}()
+	}
+	for range maxParallelFetches {
+		<-arrived
+	}
+	select {
+	case <-arrived:
+		t.Errorf("a fetch reached Steve while %d fetches ran", maxParallelFetches)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+
+	for range callers {
+		if status := <-statuses; status != http.StatusOK {
+			t.Errorf("status = %d, want 200", status)
+		}
+	}
+	if peak > maxParallelFetches {
+		t.Errorf("fetches at the same time = %d, want at most %d", peak, maxParallelFetches)
+	}
+}
+
+// TestAllowedSetFetchAnswers429WithoutAFreeSlot checks that a fetch that does
+// not get a slot inside the wait answers 429, without a request to Steve, and
+// that the throttle metric has the limit parallel.
+func TestAllowedSetFetchAnswers429WithoutAFreeSlot(t *testing.T) {
+	t.Parallel()
+	reader := sdkmetric.NewManualReader()
+	h := newHarnessOpt(t, listUpstream(steveHandler("a"), namespaceListHandler), recordingMeter(reader))
+	h.svc.fetchSlotWait = time.Millisecond
+	for range maxParallelFetches {
+		h.svc.fetchSlots <- struct{}{}
+	}
+
+	_, denied, err := h.svc.allowed(context.Background(), "c-1", callerHeader())
+	if err != nil {
+		t.Fatalf("allowed: %v", err)
+	}
+	if denied == nil || denied.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("answer = %v, want 429", denied)
+	}
+	var status statusBody
+	if err := json.NewDecoder(denied.Body).Decode(&status); err != nil {
+		t.Fatalf("decode the status: %v", err)
+	}
+	if want := fmt.Sprintf("%s: the parallel fetches of the allowed set are at the limit of %d", serviceName, maxParallelFetches); status.Message != want {
+		t.Errorf("message = %q, want %q", status.Message, want)
+	}
+	if got := h.upstream.countPath(stevePath); got != 0 {
+		t.Errorf("Steve requests = %d, want 0", got)
+	}
+
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &data); err != nil {
+		t.Fatalf("collect metrics: %v", err)
+	}
+	sum := findSum(t, data, "drover.filter.fetch.throttled")
+	if len(sum.DataPoints) != 1 || sum.DataPoints[0].Value != 1 {
+		t.Fatalf("fetch throttled data points = %+v, want one point with value 1", sum.DataPoints)
+	}
+	if limit, _ := sum.DataPoints[0].Attributes.Value(attribute.Key("limit")); limit.AsString() != limitParallel {
+		t.Errorf("limit attribute = %q, want %q", limit.AsString(), limitParallel)
 	}
 }
 

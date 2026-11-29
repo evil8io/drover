@@ -587,32 +587,81 @@ func TestListSteveRequestExcludesManagedFields(t *testing.T) {
 	}
 }
 
-func TestListSteveBodyTooLarge(t *testing.T) {
-	t.Parallel()
-	huge := fmt.Sprintf(`{"type":"collection","data":[{"id":"a","metadata":{"name":"%s"}}]}`, strings.Repeat("x", maxSteveBody))
-	h := newHarness(t, listUpstream(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, huge)
-	}, namespaceListHandler))
-
-	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+// wantBadGateway checks that the answer is a 502 Status with a message that
+// contains text.
+func wantBadGateway(t *testing.T, resp *http.Response, body []byte, text string) {
+	t.Helper()
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", resp.StatusCode)
 	}
-
 	var status struct {
 		Message string `json:"message"`
 	}
 	if err := json.Unmarshal(body, &status); err != nil {
 		t.Fatalf("parse status body %q: %v", body, err)
 	}
-	want := fmt.Sprintf("allowed set response is larger than %d bytes", maxSteveBody)
-	if !strings.Contains(status.Message, want) {
-		t.Errorf("message = %q, want to contain %q", status.Message, want)
+	if !strings.Contains(status.Message, text) {
+		t.Errorf("message = %q, want to contain %q", status.Message, text)
 	}
 }
 
-func TestListProjectsBodyTooLarge(t *testing.T) {
+// steveItems answers Steve with count namespaces, each with an annotation of
+// size bytes. The handler writes the page in parts, so the page is never in
+// the memory of the test as a whole.
+func steveItems(count, size int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		value := strings.Repeat("x", size)
+		_, _ = io.WriteString(w, `{"type":"collection","data":[`)
+		for i := range count {
+			if i > 0 {
+				_, _ = io.WriteString(w, ",")
+			}
+			_, _ = fmt.Fprintf(w, `{"id":"ns-%d","metadata":{"name":"ns-%d","annotations":{"note":%q}}}`, i, i, value)
+		}
+		_, _ = io.WriteString(w, `]}`)
+	}
+}
+
+// TestListSteveItemTooLarge checks that a Steve item above maxSteveBody fails
+// the fetch, because the decoder holds one item in memory.
+func TestListSteveItemTooLarge(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, listUpstream(steveItems(1, maxSteveBody), namespaceListHandler))
+
+	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	wantBadGateway(t, resp, body, fmt.Sprintf("allowed set response: an item is larger than %d bytes", maxSteveBody))
+}
+
+// TestListStevePageTooLarge checks that a Steve page above maxStevePage fails
+// the fetch, also when each item is below maxSteveBody.
+func TestListStevePageTooLarge(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, listUpstream(steveItems(maxStevePage/(maxSteveBody/2)+1, maxSteveBody/2), namespaceListHandler))
+
+	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	wantBadGateway(t, resp, body, fmt.Sprintf("allowed set response: a page is larger than %d bytes", maxStevePage))
+}
+
+// TestListStevePageAboveTheItemLimit checks that a Steve page above
+// maxSteveBody, with items below it, gives the allowed set. The decoder thus
+// does not hold the whole page in memory.
+func TestListStevePageAboveTheItemLimit(t *testing.T) {
+	t.Parallel()
+	const count = 5
+	h := newHarness(t, listUpstream(steveItems(count, maxSteveBody/2), namespaceListHandler))
+
+	resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	want := nameLabel + " in (ns-0,ns-1,ns-2,ns-3,ns-4)"
+	if got := h.upstream.privileged(t).query.Get("labelSelector"); got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
+	}
+}
+
+func TestListProjectsItemTooLarge(t *testing.T) {
 	t.Parallel()
 	huge := fmt.Sprintf(`{"type":"collection","data":[{"id":"local:%s"}]}`, strings.Repeat("x", maxSteveBody))
 	h := newHarness(t, listUpstreamWithProjects(steveHandler("a"), func(w http.ResponseWriter, r *http.Request) {
@@ -621,20 +670,7 @@ func TestListProjectsBodyTooLarge(t *testing.T) {
 	}, namespaceListHandler))
 
 	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502", resp.StatusCode)
-	}
-
-	var status struct {
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(body, &status); err != nil {
-		t.Fatalf("parse status body %q: %v", body, err)
-	}
-	want := fmt.Sprintf("project list response is larger than %d bytes", maxSteveBody)
-	if !strings.Contains(status.Message, want) {
-		t.Errorf("message = %q, want to contain %q", status.Message, want)
-	}
+	wantBadGateway(t, resp, body, fmt.Sprintf("project list response: an item is larger than %d bytes", maxSteveBody))
 }
 
 func TestListTooManyAllowedNames(t *testing.T) {
