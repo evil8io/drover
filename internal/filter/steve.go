@@ -93,12 +93,6 @@ type namespaceItem struct {
 	annotation string
 }
 
-// namespaceProject returns the project of a namespace of cluster, from its
-// labels and its annotations, as itemProject gives it.
-func namespaceProject(cluster string, labels, annotations map[string]string) string {
-	return itemProject(cluster, labels[projectLabel], annotations[projectLabel])
-}
-
 // itemProject returns the project of a namespace of cluster: the part of its
 // project annotation after the cluster id, when its project label has that
 // same part. It returns the empty string in every other case. A project member
@@ -371,7 +365,7 @@ func wrongKind(decoder *jsontext.Decoder, kind jsontext.Kind, want string) error
 // namespaces are all among those names. Rancher grants project visibility
 // and namespace access as two separate rights, so a project with a namespace
 // outside them is left out. extras is the subset of names whose project, as
-// namespaceProject gives it, is not one of these project ids. mislabeled
+// itemProject gives it, is not one of these project ids. mislabeled
 // marks a namespace with the project label of one of these projects, whose
 // annotation has another project. user is the Rancher user id of the caller,
 // from a SelfSubjectReview, or the subject of a ServiceAccount token, or
@@ -392,7 +386,7 @@ type allowedSet struct {
 }
 
 // allowedNamespace reports whether the caller may see the namespace: its name
-// is in the cached name set, or its project, as namespaceProject gives it, is
+// is in the cached name set, or its project, as itemProject gives it, is
 // one of the cached project ids of the caller. A cache error or a denial
 // answers false. A 429 of the shared limit or of the fetch slots takes last,
 // the set of the last answer, so an open stream does not drop the events of
@@ -401,7 +395,7 @@ type allowedSet struct {
 // of the caller, because the caller can keep its own limit empty and keep a
 // lost namespace that way. allowedNamespace keeps each new set in last, and
 // an empty set after a denial.
-func (s *Service) allowedNamespace(ctx context.Context, cluster string, header http.Header, last *lastSet, name string, labels, annotations map[string]string) bool {
+func (s *Service) allowedNamespace(ctx context.Context, cluster string, header http.Header, last *lastSet, name, label, annotation string) bool {
 	set, denied, err := s.allowed(ctx, cluster, header)
 	switch {
 	case err != nil:
@@ -425,7 +419,7 @@ func (s *Service) allowedNamespace(ctx context.Context, cluster string, header h
 	if slices.Contains(set.names, name) {
 		return true
 	}
-	project := namespaceProject(cluster, labels, annotations)
+	project := itemProject(cluster, label, annotation)
 	return project != "" && slices.Contains(set.projects, project)
 }
 
@@ -731,7 +725,7 @@ func extraNames(names []string, projectOf map[string]string, projects []string) 
 }
 
 // fetchNamespaceNames reads the namespace names of the caller, and the
-// project of each name that has one, as namespaceProject gives it.
+// project of each name that has one, as itemProject gives it.
 func (s *Service) fetchNamespaceNames(ctx context.Context, cluster, auth, cookie string) ([]string, map[string]string, *http.Response, error) {
 	names := make(map[string]struct{})
 	projectOf := make(map[string]string)

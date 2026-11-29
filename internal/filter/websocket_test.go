@@ -134,7 +134,7 @@ func eventLine(name string) []byte {
 
 // allowNames returns an allow function that accepts the given names only.
 func allowNames(names ...string) namespaceFilter {
-	return func(name string, _, _ map[string]string) bool {
+	return func(name string, _, _ string) bool {
 		for _, allowed := range names {
 			if name == allowed {
 				return true

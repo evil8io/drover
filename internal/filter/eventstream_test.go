@@ -1,0 +1,252 @@
+package filter
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+)
+
+// largeEvent returns a MODIFIED event of the namespace name with about size
+// bytes of labels before the project label and the project annotation.
+func largeEvent(name, label, annotation string, size int) string {
+	var labels strings.Builder
+	for i := 0; labels.Len() < size; i++ {
+		fmt.Fprintf(&labels, `"l%d":"x",`, i)
+	}
+	return `{"type":"MODIFIED","object":{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"` + name + `","labels":{` +
+		labels.String() + `"` + projectLabel + `":"` + label + `"},"annotations":{"` + projectLabel + `":"` + annotation + `"}}}}`
+}
+
+// countingEvents returns an event reader of source with allow, and the count
+// of the event slots that it takes and frees.
+func countingEvents(source string, allow namespaceFilter) (*namespaceEvents, *int, *int) {
+	taken, freed := new(int), new(int)
+	return &namespaceEvents{
+		scan:     newEventScanner(strings.NewReader(source)),
+		allow:    allow,
+		takeSlot: func() bool { *taken++; return true },
+		freeSlot: func() { *freed++ },
+		limit:    maxMergedEventSize,
+	}, taken, freed
+}
+
+// projectFilter passes the names in names, and the namespaces of p-1 in the
+// test cluster c-1.
+func projectFilter(names ...string) namespaceFilter {
+	return func(name, label, annotation string) bool {
+		for _, allowed := range names {
+			if name == allowed {
+				return true
+			}
+		}
+		return itemProject("c-1", label, annotation) == "p-1"
+	}
+}
+
+// TestEventFilterTakesASlotForALargeEventThatPasses checks that an event of
+// an allowed name above maxUndecidedEvent holds one event slot, and that the
+// filter keeps its exact bytes.
+func TestEventFilterTakesASlotForALargeEventThatPasses(t *testing.T) {
+	t.Parallel()
+	event := largeEvent("a", "p-9", "c-1:p-9", 4*maxUndecidedEvent)
+	events, taken, freed := countingEvents("\n"+event+"\n", projectFilter("a"))
+
+	blocks, pass, err := events.next()
+	if err != nil || !pass {
+		t.Fatalf("next = %v, %v, want the event", pass, err)
+	}
+	if got := string(bytes.Join(blocks, nil)); got != event {
+		t.Errorf("the kept event has %d bytes, want the %d bytes of the event", len(got), len(event))
+	}
+	if *taken != 1 {
+		t.Errorf("event slots taken = %d, want 1", *taken)
+	}
+	events.release()
+	if *freed != 1 {
+		t.Errorf("event slots freed = %d, want 1", *freed)
+	}
+}
+
+// TestEventFilterKeepsNoLargeEventOfANamespaceThatTheCallerCannotSee checks
+// that an event of a namespace of another project, with the project label of
+// the caller, takes no event slot, keeps at most maxUndecidedEvent bytes, and
+// is dropped.
+func TestEventFilterKeepsNoLargeEventOfANamespaceThatTheCallerCannotSee(t *testing.T) {
+	t.Parallel()
+	events, taken, _ := countingEvents(largeEvent("other", "p-1", "c-1:p-2", 4*maxUndecidedEvent), projectFilter("a"))
+	most := 0
+	// next installs keep itself, so the test walks the event with a keep
+	// function that records the most kept bytes.
+	events.scan.keep = func(part []byte) error {
+		err := events.keep(part)
+		most = max(most, events.cur.size)
+		return err
+	}
+	if err := events.readEvent(); err != nil {
+		t.Fatalf("read the event: %v", err)
+	}
+	if !events.cur.dropped && events.passes() {
+		t.Error("the event passes, want it dropped")
+	}
+	if *taken != 0 {
+		t.Errorf("event slots taken = %d, want 0", *taken)
+	}
+	if most > maxUndecidedEvent {
+		t.Errorf("kept bytes = %d, want at most %d", most, maxUndecidedEvent)
+	}
+}
+
+// TestEventFilterDropsAnInvisibleNamespaceAtItsName checks that the filter
+// drops the event of a name that the caller cannot see at the end of its
+// metadata, and goes on with the next event.
+func TestEventFilterDropsAnInvisibleNamespaceAtItsName(t *testing.T) {
+	t.Parallel()
+	small := `{"type":"ADDED","object":{"kind":"Namespace","metadata":{"name":"a"}}}`
+	events, taken, _ := countingEvents(largeEvent("other", "p-9", "c-1:p-9", 4*maxUndecidedEvent)+small, projectFilter("a"))
+
+	if _, pass, err := events.next(); err != nil || pass {
+		t.Fatalf("first next = %v, %v, want the dropped event", pass, err)
+	}
+	blocks, pass, err := events.next()
+	if err != nil || !pass || string(bytes.Join(blocks, nil)) != small {
+		t.Fatalf("second next = %q, %v, %v, want the event of a", bytes.Join(blocks, nil), pass, err)
+	}
+	if *taken != 0 {
+		t.Errorf("event slots taken = %d, want 0", *taken)
+	}
+}
+
+// TestEventFilterReportsALostEventThatPasses checks that an event of a new
+// namespace of a project of the caller, whose start is above
+// maxUndecidedEvent before its project annotation, gives errLostEvent.
+func TestEventFilterReportsALostEventThatPasses(t *testing.T) {
+	t.Parallel()
+	events, _, _ := countingEvents(largeEvent("new", "p-1", "c-1:p-1", 2*maxUndecidedEvent), projectFilter("a"))
+	if _, _, err := events.next(); !errors.Is(err, errLostEvent) {
+		t.Errorf("next = %v, want errLostEvent", err)
+	}
+}
+
+// TestEventFilterReportsAnEventAboveTheLimit checks that an event of an
+// allowed name above the limit gives errEventTooLarge.
+func TestEventFilterReportsAnEventAboveTheLimit(t *testing.T) {
+	t.Parallel()
+	events, _, freed := countingEvents(largeEvent("a", "", "", 2*maxUndecidedEvent), projectFilter("a"))
+	events.limit = maxUndecidedEvent + 1024
+	if _, _, err := events.next(); !errors.Is(err, errEventTooLarge) {
+		t.Errorf("next = %v, want errEventTooLarge", err)
+	}
+	if *freed != 1 {
+		t.Errorf("event slots freed = %d, want 1", *freed)
+	}
+}
+
+// TestEventFilterReadsEscapedKeys checks that the filter compares a key after
+// it decodes its escapes, and that it compares the key exactly.
+func TestEventFilterReadsEscapedKeys(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name  string
+		event string
+		pass  bool
+	}{
+		{"an escaped slash", `{"type":"ADDED","object":{"metadata":{"name":"x","labels":{"field.cattle.io\/projectId":"p-1"},` +
+			`"annotations":{"field.cattle.io\/projectId":"c-1:p-1"}}}}`, true},
+		{"a unicode escape", `{"type":"ADDED","object":{"metadata":{"name":"a"}}}`, true},
+		{"a key in another case", `{"type":"ADDED","object":{"metadata":{"name":"x","labels":{"field.cattle.io/projectid":"p-1"},` +
+			`"annotations":{"field.cattle.io/projectid":"c-1:p-1"}}}}`, false},
+		{"values of other kinds", `{"type":"ADDED","extra":[1,-2.5e3,true,false,null,{"a":["}"]}],"object":{"spec":{"finalizers":["\"x\\\\"]},` +
+			`"metadata":{"name":"a","uid":"u","generation":3}}}`, true},
+		{"a value that is not an event", `["ADDED"]`, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			events, _, _ := countingEvents(test.event, projectFilter("a"))
+			blocks, pass, err := events.next()
+			if err != nil {
+				t.Fatalf("next: %v", err)
+			}
+			if pass != test.pass {
+				t.Errorf("pass = %v, want %v", pass, test.pass)
+			}
+			if pass && string(bytes.Join(blocks, nil)) != test.event {
+				t.Errorf("the kept event = %q, want %q", bytes.Join(blocks, nil), test.event)
+			}
+		})
+	}
+}
+
+// TestNamespaceWatchEndsOnALostEventThatPasses checks that a chunked
+// namespace watch ends after the ERROR event with the Status 410 Expired,
+// when an event of a project of the caller is above maxUndecidedEvent before
+// its project annotation.
+func TestNamespaceWatchEndsOnALostEventThatPasses(t *testing.T) {
+	t.Parallel()
+	registry, slot := newTestRegistry(t)
+	logs := &syncBuffer{}
+	source := largeEvent("new", "p-1", "c-1:p-1", 2*maxUndecidedEvent) + "\n"
+	body, _ := filterWatchBody(context.Background(), io.NopCloser(strings.NewReader(source)), projectFilter("a"),
+		slog.New(slog.NewTextHandler(logs, nil)), registry, slot, testMetrics(t), "c-1")
+	reader := bufio.NewReader(body)
+
+	wantExpiredEvent(t, nextEvent(t, reader), "above the size limit")
+	wantCleanEnd(t, reader, "the stream stayed open after the event above the size limit")
+	if !strings.Contains(logs.String(), "ended a namespace watch, because an event of a namespace of the caller is above the size limit") {
+		t.Errorf("log = %s, want the line of the end", logs.String())
+	}
+}
+
+// TestNamespaceWatchEventsOfOneCallerHoldAtMostItsEventSlots checks that the
+// large events of the namespace watches of one caller hold at most
+// mergedEventSlotsPerCaller event slots while their clients do not read, and
+// that every event reaches its client once the clients read.
+func TestNamespaceWatchEventsOfOneCallerHoldAtMostItsEventSlots(t *testing.T) {
+	t.Parallel()
+	const streams = mergedEventSlotsPerCaller + 2
+	registry := newWatchRegistry(defaultMaxWatches, defaultMaxWatchesPerCaller)
+	event := largeEvent("a", "", "", 2*maxUndecidedEvent)
+	bodies := make([]io.ReadCloser, 0, streams)
+	for range streams {
+		slot, limit := registry.reserve(callerHash(callerHeader()))
+		if slot == nil {
+			t.Fatalf("reserve a watch slot: the %s limit refused it", limit)
+		}
+		body, _ := filterWatchBody(context.Background(), io.NopCloser(strings.NewReader(event+"\n")), projectFilter("a"),
+			testLogger(), registry, slot, testMetrics(t), "c-1")
+		bodies = append(bodies, body)
+	}
+
+	if !waitFor(func() bool { return len(registry.eventSlots.global) == mergedEventSlotsPerCaller }) {
+		t.Fatalf("event slots in use = %d, want %d", len(registry.eventSlots.global), mergedEventSlotsPerCaller)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := len(registry.eventSlots.global); got != mergedEventSlotsPerCaller {
+		t.Errorf("event slots in use = %d, want %d", got, mergedEventSlotsPerCaller)
+	}
+	type read struct {
+		data []byte
+		err  error
+	}
+	reads := make(chan read, streams)
+	for _, body := range bodies {
+		go func() {
+			data, err := io.ReadAll(body)
+			reads <- read{data, err}
+		}()
+	}
+	for range streams {
+		if got := <-reads; got.err != nil || string(got.data) != event+"\n" {
+			t.Errorf("a stream got %d bytes, %v, want the event", len(got.data), got.err)
+		}
+	}
+	if got := len(registry.eventSlots.global); got != 0 {
+		t.Errorf("event slots in use after the reads = %d, want 0", got)
+	}
+}

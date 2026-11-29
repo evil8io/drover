@@ -376,13 +376,15 @@ func (f *frameFilter) drain() error {
 	return nil
 }
 
-// emit applies the event filter of filterEvent to one event, and writes the
-// event when it passes, in the form of the last message.
+// emit applies the event filter of a namespace watch to one event, and
+// writes the event when it passes, in the form of the last message. The
+// event is in memory already, so the filter keeps no copy of it.
 func (f *frameFilter) emit(raw json.RawMessage) error {
-	if event, pass := filterEvent(raw, f.allow); !pass {
+	events := &namespaceEvents{scan: newEventScanner(bytes.NewReader(raw)), allow: f.allow, keepOff: true}
+	if _, pass, err := events.next(); err != nil || !pass {
 		f.metrics.eventDropped(f.ctx, f.cluster)
 		f.logger.DebugContext(f.ctx, "dropped a watch event",
-			"kind", event.Object.Kind, "namespace", event.Object.Metadata.Name)
+			"kind", events.cur.kind, "namespace", events.cur.object.name)
 		return nil
 	}
 

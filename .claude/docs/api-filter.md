@@ -36,6 +36,8 @@ The service handles two request patterns from a Rancher kubeconfig. With `--fano
 
    A server-side table event has one row per namespace, and the event filter checks the name and the labels of each row. For a watch without a selector, the event filter is the only check. For a watch with a selector, the event filter is a second check after the selector.
 
+   The event filter reads each event of a chunked stream with a read buffer of 4 KiB, and it does not decode the labels or the annotations into memory. It keeps the bytes of an event only while the event can pass. It decides at the name of the namespace, and at the end of the metadata of the namespace. An event of a namespace that the caller cannot see thus costs at most 32 KiB of its start. An event that passes and is larger than 32 KiB takes an event slot of the merged watches, see Merged watch, until the client takes it. A client that does not take such an event within 30 s loses its stream.
+
 A request is a watch when its `watch` parameter is present with a value other than `0` or `false`. The API server reads the parameter in the same way. The answer to a watch request is a stream over chunked HTTP, or over a websocket connection after a protocol switch. When Rancher grants a namespace to the caller after the start of the watch, the namespace becomes visible in one of three ways:
 
 - A project selector matches the new namespace at once, when the project is a complete project of the caller.
@@ -80,6 +82,7 @@ The service ends the stream after an `ERROR` event in the cases below. The event
 - The query of the client contains a `labelSelector` or a `fieldSelector`, in the same cases. The service does not apply that selector to an event of its own.
 - The allowed set of a watch with a selector changes, and the new set needs a watch without a selector.
 - The request for the new upstream watch gets a status other than 200, or other than 101 on a websocket connection.
+- An event of a namespace of the caller is larger than 3 MiB. The service also ends the stream when such an event passes only through a complete project, and the event has more than 32 KiB before its `field.cattle.io/projectId` annotation. The event filter does not keep the start of such an event, because it does not know that the event passes there. This applies to a new namespace whose name is not in the allowed set yet.
 - The caller does not have a free token for the new upstream watch.
 - The re-read gets a 429 error of the fetch rate limit per caller, and the last allowed set of the stream is older than two cache TTLs.
 
@@ -327,6 +330,8 @@ The service writes a `warn` line when the privileged list request gets a 403 err
 The service writes a `warn` line with `cluster` and `error` when the namespace list of the projects of a caller is above a limit of Fetch size. The caller then gets the name selector. The cause can be a namespace of another project with the label of a project of the caller, and with large metadata.
 
 The service writes a `debug` line with `cluster` and `bounded` when the rules of a ServiceAccount caller do not contain a namespace name. The field `bounded` is false when a rule grants `get` on `namespaces` without names. The service writes a `debug` line with `cluster` and `reason` when the API server marks the result of the rules review as incomplete. For example, the API server does this when an authorizer other than RBAC runs in the cluster.
+
+The service writes a `warn` line with `cluster` and `error` when it ends a namespace watch because of an event above the size limit, as described above.
 
 The service writes a `warn` line with `cluster` and `error` when an upgraded namespace watch ends because of an error of the upstream stream. Examples of such an error are a message that is neither JSON nor base64 text, and a reset of the upstream connection.
 

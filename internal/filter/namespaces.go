@@ -117,8 +117,8 @@ func (s *Service) roundTripNamespaces(req *http.Request, cluster string) (*http.
 	// frames of an upgraded connection. An error status has no events.
 	if watch {
 		last := &lastSet{set: set}
-		allow := func(name string, labels, annotations map[string]string) bool {
-			return s.allowedNamespace(req.Context(), cluster, req.Header, last, name, labels, annotations)
+		allow := func(name, label, annotation string) bool {
+			return s.allowedNamespace(req.Context(), cluster, req.Header, last, name, label, annotation)
 		}
 		var relay *watchRelay
 		switch filtered.StatusCode {

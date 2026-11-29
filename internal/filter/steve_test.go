@@ -459,14 +459,14 @@ func TestAllowedNamespaceForgetsTheLastSetAfterADenial(t *testing.T) {
 	ctx := context.Background()
 	last := &lastSet{set: allowedSet{names: []string{"a"}, fetched: h.clock.Now()}}
 
-	if h.svc.allowedNamespace(ctx, "c-1", callerHeader(), last, "a", nil, nil) {
+	if h.svc.allowedNamespace(ctx, "c-1", callerHeader(), last, "a", "", "") {
 		t.Fatal("allowedNamespace = true after a 403 of the fetch, want false")
 	}
 	if names := last.load().names; len(names) != 0 {
 		t.Errorf("last names = %v after a 403 of the fetch, want none", names)
 	}
 	h.clock.advance(defaultCacheTTL)
-	if h.svc.allowedNamespace(ctx, "c-1", callerHeader(), last, "a", nil, nil) {
+	if h.svc.allowedNamespace(ctx, "c-1", callerHeader(), last, "a", "", "") {
 		t.Error("allowedNamespace = true on a 429 after a 403, want false")
 	}
 	if got := h.upstream.countPath(stevePath); got != 1 {
@@ -474,28 +474,26 @@ func TestAllowedNamespaceForgetsTheLastSetAfterADenial(t *testing.T) {
 	}
 }
 
-func TestNamespaceProject(t *testing.T) {
+func TestItemProject(t *testing.T) {
 	t.Parallel()
-	label := map[string]string{projectLabel: "p-1"}
 	for _, test := range []struct {
-		name        string
-		labels      map[string]string
-		annotations map[string]string
-		want        string
+		name       string
+		label      string
+		annotation string
+		want       string
 	}{
-		{"label and annotation agree", label, map[string]string{projectLabel: "c-1:p-1"}, "p-1"},
-		{"the annotation has another project", label, map[string]string{projectLabel: "c-1:p-2"}, ""},
-		{"the annotation has another cluster", label, map[string]string{projectLabel: "c-2:p-1"}, ""},
-		{"the annotation has no cluster", label, map[string]string{projectLabel: "p-1"}, ""},
-		{"no annotation", label, nil, ""},
-		{"no label", nil, map[string]string{projectLabel: "c-1:p-1"}, ""},
-		{"an annotation key in another case", label, map[string]string{"field.cattle.io/projectid": "c-1:p-1"}, ""},
-		{"an empty project", map[string]string{projectLabel: ""}, map[string]string{projectLabel: "c-1:"}, ""},
+		{"label and annotation agree", "p-1", "c-1:p-1", "p-1"},
+		{"the annotation has another project", "p-1", "c-1:p-2", ""},
+		{"the annotation has another cluster", "p-1", "c-2:p-1", ""},
+		{"the annotation has no cluster", "p-1", "p-1", ""},
+		{"no annotation", "p-1", "", ""},
+		{"no label", "", "c-1:p-1", ""},
+		{"an empty project", "", "c-1:", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			if got := namespaceProject("c-1", test.labels, test.annotations); got != test.want {
-				t.Errorf("namespaceProject = %q, want %q", got, test.want)
+			if got := itemProject("c-1", test.label, test.annotation); got != test.want {
+				t.Errorf("itemProject = %q, want %q", got, test.want)
 			}
 		})
 	}

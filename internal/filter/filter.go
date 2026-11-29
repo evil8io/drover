@@ -344,6 +344,11 @@ func New(cfg Config) (*Service, error) {
 		fetchSlots:    newInflightSlots(maxParallelFetches, maxParallelFetchesPerCaller),
 		fetchSlotWait: fetchWaitCap,
 	}
+	// The namespace watches take their event slots from the pool of the
+	// merged watches, so one bound holds for the events of both.
+	svc.watches.eventSlots = svc.eventSlots
+	svc.watches.maxEventSize = maxEventSize
+	svc.watches.eventWriteTimeout = writeTimeout
 	svc.proxy = &httputil.ReverseProxy{
 		Rewrite:       svc.rewrite,
 		Transport:     svc,
