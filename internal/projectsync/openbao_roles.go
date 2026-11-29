@@ -409,7 +409,7 @@ func (s *Syncer) keepOpenBaoCluster(ctx context.Context, token, cluster string, 
 				if roleErr = s.keepRole(ctx, cluster, project, role, slices.Contains(roles, name)); roleErr != nil {
 					errs++
 					if missingMount(roleErr) {
-						s.openbaoObjectFailure(ctx, cluster, "role", "write", name, roleErr)
+						s.openbaoObjectFailure(ctx, cluster, "role", "request", name, roleErr)
 					}
 				}
 			}
@@ -420,7 +420,7 @@ func (s *Syncer) keepOpenBaoCluster(ctx context.Context, token, cluster string, 
 				if policyErr = s.keepPolicy(ctx, cluster, project, role, policies[policy]); policyErr != nil {
 					errs++
 					if missingMount(policyErr) {
-						s.openbaoObjectFailure(ctx, cluster, "policy", "write", policy, policyErr)
+						s.openbaoObjectFailure(ctx, cluster, "policy", "request", policy, policyErr)
 					}
 				}
 			}
@@ -492,7 +492,9 @@ func (s *Syncer) keepPolicy(ctx context.Context, cluster, project string, role a
 // service differs. A cluster member can create a project with the name of an
 // object of another writer, so keepObject does not write such an object. It
 // returns errOpenBaoConflict for it, and the error of a failed request. It
-// logs every failure but a write to a missing mount, which each caller logs.
+// logs every failure but a request under a missing mount, which each caller
+// logs. A 404 answer to a read means that OpenBao does not have the object,
+// or the mount, and the write then gets the answer for a missing mount.
 func (s *Syncer) keepObject(ctx context.Context, cluster, kind, name, key string, exists bool, read func() (bool, bool, error), write func() error) error {
 	w := s.openbao
 	action := "create"
@@ -503,6 +505,8 @@ func (s *Syncer) keepObject(ctx context.Context, cluster, kind, name, key string
 		same, own, err := read()
 		switch {
 		case hasOpenBaoStatus(err, http.StatusNotFound):
+		case missingMount(err):
+			return err
 		case err != nil:
 			s.openbaoObjectFailure(ctx, cluster, kind, "read", name, err)
 			return err

@@ -1104,6 +1104,26 @@ func TestListProjectKeepsTheRoleAndPolicyOfAnotherWriter(t *testing.T) {
 	assertOperatorObjects(t, setup, text, data)
 }
 
+// TestListProjectLogsNoErrorForAMissingMountOfAnOlderServer checks a project
+// event before the reconcile run creates the mount, against an older server
+// that answers 400 under a mount that does not exist.
+func TestListProjectLogsNoErrorForAMissingMountOfAnOlderServer(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	setup := newOpenBaoSetup(t, fake)
+	setup.bao.setMissing(acctCluster, http.StatusBadRequest)
+
+	listNewProject(t, setup, "uid-bao")
+
+	logs := setup.logs.String()
+	if !strings.Contains(logs, `level=INFO msg="the OpenBao mount does not exist yet" cluster=c-1 mount=kubernetes/c-1`) {
+		t.Errorf("no info line for the missing mount:\n%s", logs)
+	}
+	if strings.Contains(logs, "level=ERROR") {
+		t.Errorf("an error line for the missing mount:\n%s", logs)
+	}
+}
+
 // TestListProjectReadsAnObjectOfAnotherWriterOncePerInterval checks two
 // events of a project whose names collide with objects of another writer. A
 // project owner can edit the project in a loop.
