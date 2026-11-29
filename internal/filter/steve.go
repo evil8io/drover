@@ -2,11 +2,13 @@ package filter
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -26,12 +28,13 @@ const (
 	steveTimeout  = 30 * time.Second
 	maxStevePages = 100
 	// maxStevePage is the largest page of a list that a fetch reads. A fetch
-	// decodes a page item by item, so this limit bounds the time of a fetch,
-	// not its memory.
+	// decodes a page token by token, so this limit bounds the time of a
+	// fetch, not its memory.
 	maxStevePage = 32 << 20
-	// maxSteveBody is the largest answer, or item of a page, that a fetch
-	// holds in memory. A tenant sets the labels and the annotations of its
-	// namespaces, and thus the size of an item.
+	// maxSteveBody is the largest answer, or string or number of a page,
+	// that a fetch holds in memory. The API server limits the annotations of
+	// a namespace by their size in bytes, and JSON writes a control byte as
+	// six bytes, so one annotation can be about 1.5 MiB of JSON.
 	maxSteveBody    = 2 << 20
 	maxAllowedNames = 20000
 	// maxParallelFetches is the count of allowed-set fetches of all callers
@@ -77,26 +80,31 @@ const (
 	maxKnownClusters = 1024
 )
 
-// steveItem is the part of an item of a Steve namespace collection that the
-// allowed set needs.
-type steveItem struct {
-	ID       string `json:"id"`
-	Metadata struct {
-		Name        string            `json:"name"`
-		Labels      map[string]string `json:"labels"`
-		Annotations map[string]string `json:"annotations"`
-	} `json:"metadata"`
+// namespaceItem is the part of an item of a list page that the allowed set
+// needs: the id of a Steve item, the name, and the values of the project label
+// and of the project annotation.
+type namespaceItem struct {
+	id         string
+	name       string
+	label      string
+	annotation string
 }
 
-// namespaceProject returns the project of a namespace of cluster: the part of
-// its project annotation after the cluster id, when its project label has
-// that same part. It returns the empty string in every other case. A project
-// member can change the project label of its namespace, so the label alone
-// does not decide the project. The label must still agree, because the
-// project selector of a privileged list or watch matches the label.
+// namespaceProject returns the project of a namespace of cluster, from its
+// labels and its annotations, as itemProject gives it.
 func namespaceProject(cluster string, labels, annotations map[string]string) string {
-	project := annotatedProject(cluster, annotations)
-	if project == "" || labels[projectLabel] != project {
+	return itemProject(cluster, labels[projectLabel], annotations[projectLabel])
+}
+
+// itemProject returns the project of a namespace of cluster: the part of its
+// project annotation after the cluster id, when its project label has that
+// same part. It returns the empty string in every other case. A project member
+// can change the project label of its namespace, so the label alone does not
+// decide the project. The label must still agree, because the project
+// selector of a privileged list or watch matches the label.
+func itemProject(cluster, label, annotation string) string {
+	project := annotatedProject(cluster, annotation)
+	if project == "" || label != project {
 		return ""
 	}
 	return project
@@ -105,38 +113,41 @@ func namespaceProject(cluster string, labels, annotations map[string]string) str
 // annotatedProject returns the part of the project annotation after the
 // cluster id, or the empty string when the annotation is absent or has
 // another cluster id.
-func annotatedProject(cluster string, annotations map[string]string) string {
-	project, ok := strings.CutPrefix(annotations[projectLabel], cluster+":")
+func annotatedProject(cluster, annotation string) string {
+	project, ok := strings.CutPrefix(annotation, cluster+":")
 	if !ok {
 		return ""
 	}
 	return project
 }
 
-// errPageTooLarge and errItemTooLarge mark a page of a list above
-// maxStevePage, and an item of it, or any other value, above maxSteveBody.
+// errPageTooLarge and errTokenTooLarge mark a page of a list above
+// maxStevePage, and a string or a number of it above maxSteveBody.
 // errTooManyNames marks an allowed set above maxAllowedNames.
 var (
-	errPageTooLarge = fmt.Errorf("a page is larger than %d bytes", maxStevePage)
-	errItemTooLarge = fmt.Errorf("an item is larger than %d bytes", maxSteveBody)
-	errTooManyNames = fmt.Errorf("allowed set has more than %d names", maxAllowedNames)
+	errPageTooLarge  = fmt.Errorf("a page is larger than %d bytes", maxStevePage)
+	errTokenTooLarge = fmt.Errorf("a string or a number is larger than %d bytes", maxSteveBody)
+	errTooManyNames  = fmt.Errorf("allowed set has more than %d names", maxAllowedNames)
 )
 
-// boundedPage is the body of one list page under a json.Decoder. A read fails
-// once the page is larger than maxStevePage, or once the decoder holds
-// maxSteveBody bytes of the value that it decodes. The decoder reads only
-// when its buffer does not have the rest of that value, so the second limit
-// bounds the buffer of the decoder by the size of one item.
+// boundedPage is the body of one list page under a jsontext.Decoder. A read
+// fails once the page is larger than maxStevePage, or once the decoder holds
+// maxSteveBody bytes after the last token that it returned. The decoder reads
+// only when its buffer does not have the rest of the next token, so the second
+// limit bounds the buffer of the decoder by the size of one token. The size of
+// the labels and the annotations of a namespace thus does not fail a fetch.
 type boundedPage struct {
 	body    io.Reader
-	decoder *json.Decoder
+	decoder *jsontext.Decoder
 	read    int64
 }
 
-// newPageDecoder returns a decoder of one list page from body.
-func newPageDecoder(body io.Reader) *json.Decoder {
+// newPageDecoder returns a decoder of one list page from body. The decoder
+// does not track the names of an object for duplicates, because that track
+// holds every label key of a namespace in memory.
+func newPageDecoder(body io.Reader) *jsontext.Decoder {
 	page := &boundedPage{body: body}
-	page.decoder = json.NewDecoder(page)
+	page.decoder = jsontext.NewDecoder(page, jsontext.AllowDuplicateNames(true))
 	return page.decoder
 }
 
@@ -144,11 +155,11 @@ func (p *boundedPage) Read(buf []byte) (int, error) {
 	if p.read > maxStevePage {
 		return 0, errPageTooLarge
 	}
-	// InputOffset is the start of the value that the decoder decodes, so
-	// the bytes after it are the part of that value that the buffer holds.
+	// InputOffset is the end of the last token, so the bytes after it are
+	// the part of the next token that the buffer holds.
 	room := maxSteveBody - (p.read - p.decoder.InputOffset())
 	if room <= 0 {
-		return 0, errItemTooLarge
+		return 0, errTokenTooLarge
 	}
 	room = min(room, maxStevePage+1-p.read)
 	if int64(len(buf)) > room {
@@ -162,67 +173,194 @@ func (p *boundedPage) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-// decodePage decodes the JSON object of one list page with decoder. It calls
-// item for each element of the array under the key items, with the decoder
-// at that element. It decodes the value of each key in fields into its
-// target, and it skips every other key.
-func decodePage(decoder *json.Decoder, items string, fields map[string]any, item func(*json.Decoder) error) error {
-	if err := wantDelim(decoder, '{'); err != nil {
-		return err
-	}
-	for decoder.More() {
-		token, err := decoder.Token()
-		if err != nil {
-			return err
-		}
-		key, _ := token.(string)
-		target, ok := fields[key]
+// decodePage walks the JSON object of one list page. It calls item for each
+// element of the array under data, for Steve and the Rancher project API, or
+// under items, for the Kubernetes API, with the decoder at that element. It
+// returns the continue token of Steve, or the continue token in the metadata
+// of a Kubernetes list.
+func decodePage(decoder *jsontext.Decoder, item func(*jsontext.Decoder) error) (string, error) {
+	next := ""
+	err := walkObject(decoder, func(name []byte) (bool, error) {
 		switch {
-		case key == items:
-			err = decodeItems(decoder, item)
-		case ok:
-			err = decoder.Decode(target)
-		default:
-			var skipped json.RawMessage
-			err = decoder.Decode(&skipped)
+		case string(name) == "data", string(name) == "items":
+			return true, walkArray(decoder, item)
+		case string(name) == "continue":
+			value, err := readString(decoder)
+			next = value
+			return true, err
+		case string(name) == "metadata":
+			return true, walkObject(decoder, func(name []byte) (bool, error) {
+				if string(name) != "continue" {
+					return false, nil
+				}
+				value, err := readString(decoder)
+				next = value
+				return true, err
+			})
 		}
+		return false, nil
+	})
+	for _, limit := range []error{errPageTooLarge, errTokenTooLarge} {
+		if errors.Is(err, limit) {
+			// The decoder wraps the error of a read in a text of its own.
+			return "", limit
+		}
+	}
+	return next, err
+}
+
+// readNamespaceItem reads the id, the name, and the project values of one
+// item at decoder. It keeps no other string of the item.
+func readNamespaceItem(decoder *jsontext.Decoder) (namespaceItem, error) {
+	var item namespaceItem
+	err := walkObject(decoder, func(name []byte) (bool, error) {
+		switch {
+		case string(name) == "id":
+			value, err := readString(decoder)
+			item.id = value
+			return true, err
+		case string(name) == "metadata":
+			return true, walkObject(decoder, func(name []byte) (bool, error) {
+				var err error
+				switch {
+				case string(name) == "name":
+					item.name, err = readString(decoder)
+				case string(name) == "labels":
+					item.label, err = readProjectValue(decoder)
+				case string(name) == "annotations":
+					item.annotation, err = readProjectValue(decoder)
+				default:
+					return false, nil
+				}
+				return true, err
+			})
+		}
+		return false, nil
+	})
+	return item, err
+}
+
+// readProjectValue returns the value of the key projectLabel in the object of
+// labels or annotations at decoder. The key must match exactly.
+func readProjectValue(decoder *jsontext.Decoder) (string, error) {
+	project := ""
+	err := walkObject(decoder, func(name []byte) (bool, error) {
+		if string(name) != projectLabel {
+			return false, nil
+		}
+		value, err := readString(decoder)
+		project = value
+		return true, err
+	})
+	return project, err
+}
+
+// maxMemberName is the longest member name, after unquoting, that walkObject
+// gives to its callback without a copy into a larger buffer. Every name that
+// the fetch reads is shorter.
+const maxMemberName = 64
+
+// walkObject reads the JSON object at decoder, or a null value. It calls
+// member with the name of each member and with the decoder at its value.
+// member reports whether it read the value, and walkObject skips every other
+// value token by token. The name is valid until member returns. A name that
+// is longer than maxMemberName after unquoting comes as an empty name.
+func walkObject(decoder *jsontext.Decoder, member func(name []byte) (bool, error)) error {
+	switch kind := decoder.PeekKind(); kind {
+	case 'n':
+		return decoder.SkipValue()
+	case '{':
+	default:
+		return wrongKind(decoder, kind, "an object")
+	}
+	if _, err := decoder.ReadToken(); err != nil {
+		return err
+	}
+	var buf [6*maxMemberName + 2]byte
+	for {
+		switch kind := decoder.PeekKind(); kind {
+		case '}':
+			_, err := decoder.ReadToken()
+			return err
+		case '"':
+		default:
+			return wrongKind(decoder, kind, "a member name")
+		}
+		raw, err := decoder.ReadValue()
 		if err != nil {
 			return err
 		}
+		var name []byte
+		if len(raw) <= len(buf) {
+			if name, err = jsontext.AppendUnquote(buf[:0], raw); err != nil {
+				return err
+			}
+		}
+		if len(name) > maxMemberName {
+			name = nil
+		}
+		read, err := member(name)
+		if err != nil {
+			return err
+		}
+		if !read {
+			if err := decoder.SkipValue(); err != nil {
+				return err
+			}
+		}
 	}
-	_, err := decoder.Token()
-	return err
 }
 
-// decodeItems calls item for each element of the array at decoder. A null
-// value has no element.
-func decodeItems(decoder *json.Decoder, item func(*json.Decoder) error) error {
-	token, err := decoder.Token()
-	if err != nil || token == nil {
+// walkArray calls element for each element of the JSON array at decoder,
+// with the decoder at that element. A null value has no element.
+func walkArray(decoder *jsontext.Decoder, element func(*jsontext.Decoder) error) error {
+	switch kind := decoder.PeekKind(); kind {
+	case 'n':
+		return decoder.SkipValue()
+	case '[':
+	default:
+		return wrongKind(decoder, kind, "an array")
+	}
+	if _, err := decoder.ReadToken(); err != nil {
 		return err
 	}
-	if delim, ok := token.(json.Delim); !ok || delim != '[' {
-		return fmt.Errorf("the list has %v in place of an array", token)
-	}
-	for decoder.More() {
-		if err := item(decoder); err != nil {
+	for {
+		switch decoder.PeekKind() {
+		case ']':
+			_, err := decoder.ReadToken()
+			return err
+		case 0:
+			_, err := decoder.ReadToken()
+			return err
+		}
+		if err := element(decoder); err != nil {
 			return err
 		}
 	}
-	_, err = decoder.Token()
-	return err
 }
 
-// wantDelim reads the next token of decoder, and fails when it is not delim.
-func wantDelim(decoder *json.Decoder, delim json.Delim) error {
-	token, err := decoder.Token()
+// readString returns the string at decoder, or the empty string after it
+// skips a value of another kind.
+func readString(decoder *jsontext.Decoder) (string, error) {
+	if decoder.PeekKind() != '"' {
+		return "", decoder.SkipValue()
+	}
+	token, err := decoder.ReadToken()
 	if err != nil {
-		return err
+		return "", err
 	}
-	if got, ok := token.(json.Delim); !ok || got != delim {
-		return fmt.Errorf("the answer has %v in place of %v", token, delim)
+	return token.String(), nil
+}
+
+// wrongKind returns the error of the decoder when kind is 0, and an error
+// that names want for any other kind.
+func wrongKind(decoder *jsontext.Decoder, kind jsontext.Kind, want string) error {
+	if kind == 0 {
+		if _, err := decoder.ReadToken(); err != nil {
+			return err
+		}
 	}
-	return nil
+	return fmt.Errorf("the answer has %v in place of %s", kind, want)
 }
 
 // allowedSet is the cached view of one caller. It has the namespace names
@@ -359,7 +497,7 @@ func (s *Service) waitFetch(ctx context.Context, l *limiter, limit string) (*htt
 }
 
 // takeFetchSlot takes one of the slots of the fetches that run at the same
-// time. Each fetch can hold an item of maxSteveBody bytes, so without the
+// time. Each fetch can hold a string of maxSteveBody bytes, so without the
 // slots, a tenant with many tokens can start enough fetches to exceed the
 // memory of the service. It returns a 429 answer when no slot is free inside
 // fetchSlotWait. The caller gives the slot back to fetchSlots.
@@ -481,16 +619,6 @@ func allowedProjects(names []string, projectOf map[string]string, visible []stri
 	return slices.Sorted(maps.Keys(set))
 }
 
-// namespaceMetadata is the part of an item of a namespace list that
-// completeProjects reads.
-type namespaceMetadata struct {
-	Metadata struct {
-		Name        string            `json:"name"`
-		Labels      map[string]string `json:"labels"`
-		Annotations map[string]string `json:"annotations"`
-	} `json:"metadata"`
-}
-
 // completeProjects returns the projects of candidates whose namespaces are
 // all in names, which is sorted. It lists the namespaces under the project
 // label of the candidates with the service token, because the caller can have
@@ -537,39 +665,35 @@ func (s *Service) completeProjects(ctx context.Context, cluster string, names, c
 			_ = resp.Body.Close()
 			return nil, false, fmt.Errorf("project namespace list request returned %s", resp.Status)
 		}
-		var metadata struct {
-			Continue string `json:"continue"`
-		}
-		decoder := newPageDecoder(resp.Body)
-		decodeErr := decodePage(decoder, "items", map[string]any{"metadata": &metadata}, func(decoder *json.Decoder) error {
-			var item namespaceMetadata
-			if err := decoder.Decode(&item); err != nil {
+		pageNext, decodeErr := decodePage(newPageDecoder(resp.Body), func(decoder *jsontext.Decoder) error {
+			item, err := readNamespaceItem(decoder)
+			if err != nil {
 				return err
 			}
-			project := annotatedProject(cluster, item.Metadata.Annotations)
-			if project != item.Metadata.Labels[projectLabel] {
+			project := annotatedProject(cluster, item.annotation)
+			if project != item.label {
 				mislabeled = true
 			}
-			if _, found := slices.BinarySearch(names, item.Metadata.Name); !found && project != "" {
+			if _, found := slices.BinarySearch(names, item.name); !found && project != "" {
 				partial[project] = struct{}{}
 			}
 			return nil
 		})
 		_ = resp.Body.Close()
 		switch {
-		case errors.Is(decodeErr, errPageTooLarge), errors.Is(decodeErr, errItemTooLarge):
+		case errors.Is(decodeErr, errPageTooLarge), errors.Is(decodeErr, errTokenTooLarge):
 			s.logger.WarnContext(ctx, "the namespace list of the projects of the caller is too large, so the caller gets the name selector",
 				"cluster", cluster, "error", decodeErr.Error())
 			return nil, false, nil
 		case decodeErr != nil:
 			return nil, false, fmt.Errorf("project namespace list response: %w", decodeErr)
-		case metadata.Continue == "":
+		case pageNext == "":
 			return slices.DeleteFunc(slices.Clone(candidates), func(project string) bool {
 				_, ok := partial[project]
 				return ok
 			}), mislabeled, nil
 		}
-		next = metadata.Continue
+		next = pageNext
 	}
 	return nil, false, fmt.Errorf("project namespace list has more than %d pages", maxStevePages)
 }
@@ -637,22 +761,17 @@ func (s *Service) fetchNamespaceNames(ctx context.Context, cluster, auth, cookie
 			}
 		}
 
-		next := ""
-		decoder := newPageDecoder(resp.Body)
-		decodeErr := decodePage(decoder, "data", map[string]any{"continue": &next}, func(decoder *json.Decoder) error {
-			var item steveItem
-			if err := decoder.Decode(&item); err != nil {
+		next, decodeErr := decodePage(newPageDecoder(resp.Body), func(decoder *jsontext.Decoder) error {
+			item, err := readNamespaceItem(decoder)
+			if err != nil {
 				return err
 			}
-			name := item.Metadata.Name
-			if name == "" {
-				name = item.ID
-			}
+			name := cmp.Or(item.name, item.id)
 			if name == "" {
 				return nil
 			}
 			names[name] = struct{}{}
-			if project := namespaceProject(cluster, item.Metadata.Labels, item.Metadata.Annotations); project != "" {
+			if project := itemProject(cluster, item.label, item.annotation); project != "" {
 				projectOf[name] = project
 			}
 			if len(names) > maxAllowedNames {
@@ -724,15 +843,12 @@ func (s *Service) fetchProjectIDs(ctx context.Context, cluster, auth, cookie str
 	}
 
 	ids := make(map[string]struct{})
-	decoder := newPageDecoder(resp.Body)
-	decodeErr := decodePage(decoder, "data", nil, func(decoder *json.Decoder) error {
-		var item struct {
-			ID string `json:"id"`
-		}
-		if err := decoder.Decode(&item); err != nil {
+	_, decodeErr := decodePage(newPageDecoder(resp.Body), func(decoder *jsontext.Decoder) error {
+		item, err := readNamespaceItem(decoder)
+		if err != nil {
 			return err
 		}
-		if id, ok := strings.CutPrefix(item.ID, cluster+":"); ok && id != "" {
+		if id, ok := strings.CutPrefix(item.id, cluster+":"); ok && id != "" {
 			ids[id] = struct{}{}
 		}
 		return nil

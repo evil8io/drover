@@ -485,6 +485,39 @@ func TestWatchKeepsTheProjectSelectorWhenANamespaceOfAnotherProjectHasItsLabel(t
 	}
 }
 
+// TestWatchKeepsItsProjectSelectorWithALargeNamespaceOfAnotherProject checks
+// that a namespace of another project with the label of p-v, and with
+// metadata above maxSteveBody in total, does not end the project-selector
+// watch of a member of p-v.
+func TestWatchKeepsItsProjectSelectorWithALargeNamespaceOfAnotherProject(t *testing.T) {
+	t.Parallel()
+	item := escapedNamespace(t, "other", "p-v", "c-1:p-a")
+	release := make(chan struct{})
+	defer close(release)
+	h := newHarnessOpt(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "v-1", project: "p-v"}),
+		projectsHandler("p-v"),
+		openWatch(release),
+	), shortTTL)
+	h.upstream.setProjectNamespaces(steveNamespace{name: "v-1", project: "p-v"})
+
+	reader := startWatch(t, h)
+	h.upstream.setProjectList(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", jsonContentType)
+		_, _ = io.WriteString(w, `{"kind":"PartialObjectMetadataList","apiVersion":"meta.k8s.io/v1","metadata":{},"items":[`+
+			`{"metadata":{"name":"v-1"`+steveNamespace{name: "v-1", project: "p-v"}.projectMetadata()+`}},`)
+		_, _ = w.Write(item)
+		_, _ = io.WriteString(w, `]}`)
+	})
+	wantOpenAfterTick(t, h, reader)
+	if got, want := privilegedWatches(h.upstream)[0].query.Get("labelSelector"), projectLabel+" in (p-v)"; got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
+	}
+	if got := len(privilegedWatches(h.upstream)); got != 1 {
+		t.Errorf("privileged watches = %d, want 1", got)
+	}
+}
+
 func TestWatchPassesBookmark(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, listUpstream(steveHandler(), func(w http.ResponseWriter, r *http.Request) {

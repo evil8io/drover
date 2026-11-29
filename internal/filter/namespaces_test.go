@@ -448,7 +448,7 @@ func TestListNameSelectorWhenAProjectPageIsTooLarge(t *testing.T) {
 		size  int
 		text  string
 	}{
-		{"an item above the item limit", 1, maxSteveBody, "an item is larger than"},
+		{"a string above the token limit", 1, maxSteveBody, "a string or a number is larger than"},
 		{"a page above the page limit", maxStevePage/(maxSteveBody/2) + 1, maxSteveBody / 2, "a page is larger than"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -709,18 +709,18 @@ func steveItems(count, size int) http.HandlerFunc {
 	}
 }
 
-// TestListSteveItemTooLarge checks that a Steve item above maxSteveBody fails
-// the fetch, because the decoder holds one item in memory.
-func TestListSteveItemTooLarge(t *testing.T) {
+// TestListSteveTokenTooLarge checks that a string of a Steve item above
+// maxSteveBody fails the fetch, because the decoder holds one token in memory.
+func TestListSteveTokenTooLarge(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, listUpstream(steveItems(1, maxSteveBody), namespaceListHandler))
 
 	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
-	wantBadGateway(t, resp, body, fmt.Sprintf("allowed set response: an item is larger than %d bytes", maxSteveBody))
+	wantBadGateway(t, resp, body, fmt.Sprintf("allowed set response: a string or a number is larger than %d bytes", maxSteveBody))
 }
 
 // TestListStevePageTooLarge checks that a Steve page above maxStevePage fails
-// the fetch, also when each item is below maxSteveBody.
+// the fetch, also when each string is below maxSteveBody.
 func TestListStevePageTooLarge(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, listUpstream(steveItems(maxStevePage/(maxSteveBody/2)+1, maxSteveBody/2), namespaceListHandler))
@@ -729,10 +729,10 @@ func TestListStevePageTooLarge(t *testing.T) {
 	wantBadGateway(t, resp, body, fmt.Sprintf("allowed set response: a page is larger than %d bytes", maxStevePage))
 }
 
-// TestListStevePageAboveTheItemLimit checks that a Steve page above
-// maxSteveBody, with items below it, gives the allowed set. The decoder thus
+// TestListStevePageAboveTheTokenLimit checks that a Steve page above
+// maxSteveBody, with strings below it, gives the allowed set. The decoder thus
 // does not hold the whole page in memory.
-func TestListStevePageAboveTheItemLimit(t *testing.T) {
+func TestListStevePageAboveTheTokenLimit(t *testing.T) {
 	t.Parallel()
 	const count = 5
 	h := newHarness(t, listUpstream(steveItems(count, maxSteveBody/2), namespaceListHandler))
@@ -747,7 +747,53 @@ func TestListStevePageAboveTheItemLimit(t *testing.T) {
 	}
 }
 
-func TestListProjectsItemTooLarge(t *testing.T) {
+// escapedNamespace returns the JSON of a namespace with the project label
+// label, the project annotation annotation, and a 256 KiB annotation of
+// control bytes, as the API server encodes it. The API server limits the
+// annotations by their total size in bytes, and JSON writes each control
+// byte as six bytes. About 600 KiB of short labels put the namespace above
+// maxSteveBody in total, while each string stays below it.
+func escapedNamespace(t *testing.T, name, label, annotation string) []byte {
+	t.Helper()
+	annotations := map[string]string{projectLabel: annotation}
+	annotations["x"] = strings.Repeat("\x01", 256<<10-len(projectLabel)-len(annotation)-1)
+	labels := map[string]string{projectLabel: label}
+	for i := 0; i < 60000; i++ {
+		labels[fmt.Sprintf("l%d", i)] = ""
+	}
+	raw, err := json.Marshal(map[string]any{"id": name, "metadata": map[string]any{"name": name, "labels": labels, "annotations": annotations}})
+	if err != nil {
+		t.Fatalf("marshal the namespace: %v", err)
+	}
+	if len(raw) <= maxSteveBody {
+		t.Fatalf("the namespace has %d bytes, want more than %d", len(raw), maxSteveBody)
+	}
+	return raw
+}
+
+// TestListAllowsANamespaceAboveTheTokenLimitInTotal checks that a namespace
+// whose metadata is above maxSteveBody in total, with each string below it,
+// is in the allowed set.
+func TestListAllowsANamespaceAboveTheTokenLimitInTotal(t *testing.T) {
+	t.Parallel()
+	item := escapedNamespace(t, "a", "p-a", "c-1:p-a")
+	h := newHarness(t, listUpstream(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"type":"collection","data":[`)
+		_, _ = w.Write(item)
+		_, _ = io.WriteString(w, `]}`)
+	}, namespaceListHandler))
+
+	resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got, want := h.upstream.privileged(t).query.Get("labelSelector"), nameLabel+" in (a)"; got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
+	}
+}
+
+func TestListProjectsTokenTooLarge(t *testing.T) {
 	t.Parallel()
 	huge := fmt.Sprintf(`{"type":"collection","data":[{"id":"local:%s"}]}`, strings.Repeat("x", maxSteveBody))
 	h := newHarness(t, listUpstreamWithProjects(steveHandler("a"), func(w http.ResponseWriter, r *http.Request) {
@@ -756,7 +802,7 @@ func TestListProjectsItemTooLarge(t *testing.T) {
 	}, namespaceListHandler))
 
 	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
-	wantBadGateway(t, resp, body, fmt.Sprintf("project list response: an item is larger than %d bytes", maxSteveBody))
+	wantBadGateway(t, resp, body, fmt.Sprintf("project list response: a string or a number is larger than %d bytes", maxSteveBody))
 }
 
 func TestListTooManyAllowedNames(t *testing.T) {
