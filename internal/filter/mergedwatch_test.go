@@ -1129,41 +1129,58 @@ func TestMergedWatchEndsWhenTheAllowedSetIsNotRead(t *testing.T) {
 
 // TestMergedWatchStaysOpenAfterOneFailedReRead checks that one failed re-read
 // of the allowed set does not end the stream, when the next re-read succeeds.
-// The bound on the age of the allowed set keeps its default, two cache TTLs.
+// The next re-read can take more than half a cache TTL. The bound on the age
+// of the allowed set keeps its default, two cache TTLs.
 func TestMergedWatchStaysOpenAfterOneFailedReRead(t *testing.T) {
 	t.Parallel()
-	release := make(chan struct{})
-	defer close(release)
+	for _, test := range []struct {
+		name string
+		next time.Duration
+	}{
+		{"next re-read is fast", 0},
+		{"next re-read takes more than half a TTL", 250 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			defer close(release)
 
-	var fail atomic.Bool
-	var fetches atomic.Int32
-	steve := func(w http.ResponseWriter, r *http.Request) {
-		fetches.Add(1)
-		if fail.CompareAndSwap(true, false) {
-			errorStatus(w, r)
-			return
-		}
-		steveHandler("a")(w, r)
-	}
-	h := newHarnessOpt(t, collectionUpstream(steve, namespaceWatches(release, map[string][]string{"a": {podEvent("a")}})),
-		withFanout, func(cfg *Config) { cfg.CacheTTL = 400 * time.Millisecond })
+			var fail, slow atomic.Bool
+			var fetches atomic.Int32
+			steve := func(w http.ResponseWriter, r *http.Request) {
+				if fail.CompareAndSwap(true, false) {
+					slow.Store(true)
+					fetches.Add(1)
+					errorStatus(w, r)
+					return
+				}
+				if slow.CompareAndSwap(true, false) {
+					time.Sleep(test.next)
+				}
+				fetches.Add(1)
+				steveHandler("a")(w, r)
+			}
+			h := newHarnessOpt(t, collectionUpstream(steve, namespaceWatches(release, map[string][]string{"a": {podEvent("a")}})),
+				withFanout, func(cfg *Config) { cfg.CacheTTL = 400 * time.Millisecond })
 
-	_, reader := startMergedWatch(t, h, podsPath+"?watch=true")
-	if got := nextEvent(t, reader); got != podEvent("a") {
-		t.Fatalf("event = %q, want %q", got, podEvent("a"))
-	}
+			_, reader := startMergedWatch(t, h, podsPath+"?watch=true")
+			if got := nextEvent(t, reader); got != podEvent("a") {
+				t.Fatalf("event = %q, want %q", got, podEvent("a"))
+			}
 
-	fail.Store(true)
-	before := fetches.Load()
-	h.clock.advance(time.Minute)
-	lines := readLine(reader)
-	if !waitFor(func() bool { return fetches.Load() >= before+2 || len(lines) > 0 }) {
-		t.Fatalf("re-reads after the failure = %d, want 2", fetches.Load()-before)
-	}
-	select {
-	case got := <-lines:
-		t.Fatalf("the stream gave %q with the error %v after one failed re-read, want an open stream", got.line, got.err)
-	case <-time.After(time.Second):
+			fail.Store(true)
+			before := fetches.Load()
+			h.clock.advance(time.Minute)
+			lines := readLine(reader)
+			if !waitFor(func() bool { return fetches.Load() >= before+2 || len(lines) > 0 }) {
+				t.Fatalf("re-reads after the failure = %d, want 2", fetches.Load()-before)
+			}
+			select {
+			case got := <-lines:
+				t.Fatalf("the stream gave %q with the error %v after one failed re-read, want an open stream", got.line, got.err)
+			case <-time.After(time.Second):
+			}
+		})
 	}
 }
 

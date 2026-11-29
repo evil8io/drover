@@ -1168,9 +1168,10 @@ func (s *Service) trackAllowedSet(ctx context.Context, req *http.Request, target
 
 	// The value of a tick is the time for which the ticker planned the tick,
 	// not the time of the receive. The stream ends after a failed re-read
-	// when the next tick is past stale. The re-read at the last tick before
-	// stale gets half a TTL, so one failed re-read does not end the stream.
-	budget := s.staleAfter + s.cache.ttl/2
+	// when the next tick is at or past stale. The re-read at the last tick
+	// before stale gets a full TTL, so one failed re-read and one slow
+	// re-read do not end the stream.
+	budget := s.staleAfter + s.cache.ttl
 	stale := time.Now().Add(budget)
 	ticker := time.NewTicker(s.cache.ttl)
 	defer ticker.Stop()
