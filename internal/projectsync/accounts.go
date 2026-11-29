@@ -78,7 +78,8 @@ type accountState struct {
 	// settled maps a namespace name to the key that the worker compares: the
 	// project, the uid of its account namespace, and the uid of the namespace,
 	// from the last run. The worker skips a namespace whose key is unchanged
-	// since that run, so a watch replay after a restart costs no request.
+	// since that run, so a watch replay after a restart costs no request. It
+	// does not skip a namespace that it handled itself.
 	settled map[string]string
 	// openbao is the uid of the OpenBao namespace when the last run trusted
 	// it, and "" otherwise. The lister gives it to the OpenBao RoleBinding of
@@ -1134,7 +1135,10 @@ func (s *Syncer) applyAccounts(ctx context.Context, cluster string, watch *clust
 			watch.projects.put(target)
 		}
 	}
-	if state.settled[nsName] == key {
+	// The run settles a namespace from its list. After the worker handled the
+	// namespace, the role bindings follow that work, also when the list of
+	// the run is older and has the current key.
+	if _, handled := seen[nsName]; !handled && state.settled[nsName] == key {
 		seen[nsName] = key
 		return
 	}

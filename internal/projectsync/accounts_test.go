@@ -1055,6 +1055,42 @@ func TestWorkerWritesNoRoleBindingForAListerItemOfAnOlderNamespace(t *testing.T)
 	}
 }
 
+// TestWorkerWritesTheRoleBindingsOfANamespaceMovedBackToItsProject checks a
+// namespace that is moved from p-alpha to p-beta, and back to p-alpha, within
+// one interval. The last run settled the namespace in p-alpha.
+func TestWorkerWritesTheRoleBindingsOfANamespaceMovedBackToItsProject(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addNamespace(tenantNamespace("ns-a", "p-alpha"))
+	for _, role := range accountRoles {
+		fake.addRoleBinding("ns-a", accountBinding("RoleBinding", roleBindingName(role), "ns-a",
+			role.clusterRole, acctCluster, "p-alpha", "uid-alpha", role))
+	}
+	syncer, _ := newAccountsSyncer(t, fake)
+	syncer.setAccounts(acctCluster, accountState{
+		projects:   []string{"p-acct"},
+		namespaces: map[string]string{"p-alpha": "uid-alpha", "p-beta": "uid-beta"},
+		settled:    map[string]string{"ns-a": settledKey("p-alpha", "uid-alpha", "uid-ns-a")},
+	})
+	syncer.setClusters(map[string]map[string]project{acctCluster: {
+		"p-alpha": {ID: acctCluster + ":p-alpha", ClusterID: acctCluster, Name: "p-alpha"},
+		"p-beta":  {ID: acctCluster + ":p-beta", ClusterID: acctCluster, Name: "p-beta"},
+	}})
+
+	work(t, syncer,
+		patchItem{target: tenantNamespace("ns-a", "p-beta"), origin: originWatch},
+		patchItem{target: tenantNamespace("ns-a", "p-alpha"), origin: originWatch})
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for _, role := range accountRoles {
+		b := fake.roleBindings["ns-a"][roleBindingName(role)]
+		if len(b.Subjects) != 1 || b.Subjects[0].Namespace != accountNamespace(acctCluster, "p-alpha") {
+			t.Errorf("subjects of %s after the move back = %v, want the account namespace of p-alpha", roleBindingName(role), b.Subjects)
+		}
+	}
+}
+
 // TestReconcileDeletesTheRoleBindingsOfAnotherProjectInAPendingProject checks
 // a namespace of p-beta, whose account namespace check fails in the run. The
 // namespace keeps the RoleBindings of p-beta, and loses those of p-alpha.
