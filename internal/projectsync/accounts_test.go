@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -689,14 +690,14 @@ func TestApplyAccountsHandlesTheNamespaceCases(t *testing.T) {
 			settled:    map[string]string{"ns-a": settledKey("p-alpha", "uid-1", "uid-ns-a")},
 		})
 		watch := newClusterWatch(10)
-		seen := make(map[string]string)
+		seen := newWorkerCache()
 
 		syncer.applyAccounts(context.Background(), acctCluster, watch, patchItem{target: tenantNamespace("ns-a", "p-alpha")}, seen)
 
 		if got := fake.all(); len(got) != 0 {
 			t.Errorf("requests = %d, want 0", len(got))
 		}
-		if got, want := seen["ns-a"], settledKey("p-alpha", "uid-1", "uid-ns-a"); got != want {
+		if got, want := seen.entries["ns-a"].key, settledKey("p-alpha", "uid-1", "uid-ns-a"); got != want {
 			t.Errorf("seen[ns-a] = %q, want %q", got, want)
 		}
 	})
@@ -714,7 +715,7 @@ func TestApplyAccountsHandlesTheNamespaceCases(t *testing.T) {
 			settled:    map[string]string{"ns-a": settledKey("p-alpha", "uid-1", "uid-ns-a")},
 		})
 		watch := newClusterWatch(10)
-		seen := make(map[string]string)
+		seen := newWorkerCache()
 
 		syncer.applyAccounts(context.Background(), acctCluster, watch, patchItem{target: tenantNamespace("ns-a", "p-beta")}, seen)
 
@@ -729,7 +730,7 @@ func TestApplyAccountsHandlesTheNamespaceCases(t *testing.T) {
 				t.Errorf("subjects of %s after the move = %v, want the account namespace of p-beta", path, updated.Subjects)
 			}
 		}
-		if got, want := seen["ns-a"], settledKey("p-beta", "uid-2", "uid-ns-a"); got != want {
+		if got, want := seen.entries["ns-a"].key, settledKey("p-beta", "uid-2", "uid-ns-a"); got != want {
 			t.Errorf("seen[ns-a] = %q, want %q", got, want)
 		}
 	})
@@ -747,7 +748,7 @@ func TestApplyAccountsHandlesTheNamespaceCases(t *testing.T) {
 			settled:    map[string]string{"ns-b": settledKey("p-alpha", "uid-1", "uid-ns-b")},
 		})
 		watch := newClusterWatch(10)
-		seen := make(map[string]string)
+		seen := newWorkerCache()
 
 		var target namespace
 		target.Metadata.Name = "ns-b"
@@ -759,7 +760,7 @@ func TestApplyAccountsHandlesTheNamespaceCases(t *testing.T) {
 				t.Errorf("DELETE requests of %s = %d, want 1", path, len(got))
 			}
 		}
-		if got, want := seen["ns-b"], settledKey("", "", ""); got != want {
+		if got, want := seen.entries["ns-b"].key, settledKey("", "", ""); got != want {
 			t.Errorf("seen[ns-b] = %q, want %q", got, want)
 		}
 	})
@@ -769,13 +770,14 @@ func TestApplyAccountsHandlesTheNamespaceCases(t *testing.T) {
 		fake := newAccountsFake(t)
 		syncer, _ := newAccountsSyncer(t, fake)
 		watch := newClusterWatch(10)
-		seen := map[string]string{"ns-a": "something"}
+		seen := newWorkerCache()
+		seen.entries["ns-a"] = cacheEntry{key: "something"}
 
 		var target namespace
 		target.Metadata.Name = "ns-a"
 		syncer.applyAccounts(context.Background(), acctCluster, watch, patchItem{target: target, deleted: true}, seen)
 
-		if _, ok := seen["ns-a"]; ok {
+		if _, ok := seen.entries["ns-a"]; ok {
 			t.Error("seen still has ns-a")
 		}
 		if got := fake.all(); len(got) != 0 {
@@ -789,7 +791,7 @@ func TestApplyAccountsHandlesTheNamespaceCases(t *testing.T) {
 		syncer, _ := newAccountsSyncer(t, fake)
 		syncer.setAccounts(acctCluster, accountState{projects: []string{"p-acct"}})
 		watch := newClusterWatch(10)
-		seen := make(map[string]string)
+		seen := newWorkerCache()
 
 		var target namespace
 		target.Metadata.Name = "junk-in-account"
@@ -799,7 +801,7 @@ func TestApplyAccountsHandlesTheNamespaceCases(t *testing.T) {
 		if got := fake.all(); len(got) != 0 {
 			t.Errorf("requests = %d, want 0", len(got))
 		}
-		if _, ok := seen["junk-in-account"]; !ok {
+		if _, ok := seen.entries["junk-in-account"]; !ok {
 			t.Error("seen has no entry for junk-in-account")
 		}
 	})
@@ -816,7 +818,7 @@ func TestApplyAccountsHandlesTheNamespaceCases(t *testing.T) {
 			acctCluster: {"p-outside": {ID: acctCluster + ":p-outside", ClusterID: acctCluster, Name: "p-outside"}},
 		})
 		watch := newClusterWatch(10)
-		seen := make(map[string]string)
+		seen := newWorkerCache()
 
 		var target namespace
 		target.Metadata.Name = accountNamespace(acctCluster, "p-outside")
@@ -956,6 +958,304 @@ func TestWorkerDeletesTheRoleBindingsOfTheOldProjectOfAMovedNamespace(t *testing
 		path := roleBindingsPath(acctCluster, "ns-a") + "/" + roleBindingName(role)
 		if got := filterMethod(fake.requestsOfPath(path), http.MethodDelete); len(got) != 1 {
 			t.Errorf("DELETE requests of %s = %d, want 1", path, len(got))
+		}
+	}
+}
+
+// subjectNamespaces returns the subject namespace of every role binding that
+// a POST or a PUT under the role binding collection of ns wrote.
+func subjectNamespaces(t *testing.T, fake *accountsFake, ns string) []string {
+	t.Helper()
+	collection := roleBindingsPath(acctCluster, ns)
+	var out []string
+	for _, req := range fake.all() {
+		if (req.method == http.MethodPost && req.path == collection) ||
+			(req.method == http.MethodPut && strings.HasPrefix(req.path, collection+"/")) {
+			for _, s := range decodeBody[binding](t, req.body).Subjects {
+				out = append(out, s.Namespace)
+			}
+		}
+	}
+	return out
+}
+
+// TestReconcileWritesNoRoleBindingIntoANamespaceCreatedAgainInAnotherProject
+// checks a namespace of p-alpha that is deleted and created again in p-beta
+// between the namespace list and the role binding list of a run.
+func TestReconcileWritesNoRoleBindingIntoANamespaceCreatedAgainInAnotherProject(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", nil)
+	fake.addProject("p-beta", nil)
+	fake.addNamespace(tenantNamespace("shared", "p-alpha"))
+	syncer, _ := newAccountsSyncer(t, fake)
+	syncer.reconcile(context.Background())
+	sharedPath := namespacePath(acctCluster, "shared")
+
+	fake.resetRequests()
+	syncer.reconcile(context.Background())
+	if got := filterMethod(fake.requestsOfPath(sharedPath), http.MethodGet); len(got) != 0 {
+		t.Errorf("reads of shared in a run without a role binding write = %d, want 0", len(got))
+	}
+
+	beta := fake.namespaceUID(accountNamespace(acctCluster, "p-beta"))
+	var once sync.Once
+	fake.onRequest(func(method, path string) {
+		if method != http.MethodGet || path != roleBindingsPath(acctCluster, "") {
+			return
+		}
+		once.Do(func() {
+			created := tenantNamespace("shared", "p-beta")
+			created.Metadata.UID = "uid-shared-2"
+			fake.addNamespace(created)
+			for _, role := range accountRoles {
+				fake.addRoleBinding("shared", accountBinding("RoleBinding", roleBindingName(role), "shared",
+					role.clusterRole, acctCluster, "p-beta", beta, role))
+			}
+		})
+	})
+	fake.resetRequests()
+	syncer.reconcile(context.Background())
+
+	if got := subjectNamespaces(t, fake, "shared"); len(got) != 0 {
+		t.Errorf("role binding writes in shared after the new create = %v, want none", got)
+	}
+	if got := filterMethod(fake.requestsOfPath(sharedPath), http.MethodGet); len(got) != 1 {
+		t.Errorf("reads of shared = %d, want 1 before the first write", len(got))
+	}
+}
+
+// TestWorkerWritesNoRoleBindingForAListerItemOfAnOlderNamespace checks a
+// lister item of p-alpha for a namespace that is created again in p-beta
+// after the list of the lister.
+func TestWorkerWritesNoRoleBindingForAListerItemOfAnOlderNamespace(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	created := tenantNamespace("shared", "p-beta")
+	created.Metadata.UID = "uid-shared-2"
+	fake.addNamespace(created)
+	for _, role := range accountRoles {
+		fake.addRoleBinding("shared", accountBinding("RoleBinding", roleBindingName(role), "shared",
+			role.clusterRole, acctCluster, "p-beta", "uid-beta", role))
+	}
+	syncer, _ := newAccountsSyncer(t, fake)
+	syncer.setAccounts(acctCluster, accountState{
+		projects:   []string{"p-acct"},
+		namespaces: map[string]string{"p-alpha": "uid-alpha", "p-beta": "uid-beta"},
+		settled:    map[string]string{},
+	})
+	syncer.setClusters(map[string]map[string]project{acctCluster: {
+		"p-alpha": {ID: acctCluster + ":p-alpha", ClusterID: acctCluster, Name: "p-alpha"},
+		"p-beta":  {ID: acctCluster + ":p-beta", ClusterID: acctCluster, Name: "p-beta"},
+	}})
+
+	work(t, syncer, patchItem{target: tenantNamespace("shared", "p-alpha"), origin: originProject})
+
+	if got := subjectNamespaces(t, fake, "shared"); len(got) != 0 {
+		t.Errorf("role binding writes in shared for the old lister item = %v, want none", got)
+	}
+}
+
+// TestWorkerWritesTheRoleBindingsOfANamespaceMovedBackToItsProject checks a
+// namespace that is moved from p-alpha to p-beta, and back to p-alpha, within
+// one interval. The last run settled the namespace in p-alpha.
+func TestWorkerWritesTheRoleBindingsOfANamespaceMovedBackToItsProject(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addNamespace(tenantNamespace("ns-a", "p-alpha"))
+	for _, role := range accountRoles {
+		fake.addRoleBinding("ns-a", accountBinding("RoleBinding", roleBindingName(role), "ns-a",
+			role.clusterRole, acctCluster, "p-alpha", "uid-alpha", role))
+	}
+	syncer, _ := newAccountsSyncer(t, fake)
+	syncer.setAccounts(acctCluster, accountState{
+		projects:   []string{"p-acct"},
+		namespaces: map[string]string{"p-alpha": "uid-alpha", "p-beta": "uid-beta"},
+		settled:    map[string]string{"ns-a": settledKey("p-alpha", "uid-alpha", "uid-ns-a")},
+	})
+	syncer.setClusters(map[string]map[string]project{acctCluster: {
+		"p-alpha": {ID: acctCluster + ":p-alpha", ClusterID: acctCluster, Name: "p-alpha"},
+		"p-beta":  {ID: acctCluster + ":p-beta", ClusterID: acctCluster, Name: "p-beta"},
+	}})
+
+	work(t, syncer,
+		patchItem{target: tenantNamespace("ns-a", "p-beta"), origin: originWatch},
+		patchItem{target: tenantNamespace("ns-a", "p-alpha"), origin: originWatch})
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for _, role := range accountRoles {
+		b := fake.roleBindings["ns-a"][roleBindingName(role)]
+		if len(b.Subjects) != 1 || b.Subjects[0].Namespace != accountNamespace(acctCluster, "p-alpha") {
+			t.Errorf("subjects of %s after the move back = %v, want the account namespace of p-alpha", roleBindingName(role), b.Subjects)
+		}
+	}
+}
+
+// workSteps runs one worker of acctCluster, and returns a function that puts
+// one item on its queue and waits until the queue is empty, and a function
+// that stops the worker.
+func workSteps(t *testing.T, syncer *Syncer) (func(patchItem), func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	watch := newClusterWatch(syncer.patchRate)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		syncer.patchWorker(ctx, acctCluster, watch)
+	}()
+	step := func(item patchItem) {
+		watch.patches.put(item)
+		waitForQueue(t, watch.patches)
+	}
+	return step, func() { cancel(); <-done }
+}
+
+// TestWorkerWritesTheBindingsOfAMoveBackAfterAnOlderListerItem checks a
+// namespace that is moved from p-alpha to p-beta and back. Between the two
+// moves, a lister item of p-alpha from a list before the first move arrives,
+// and the worker writes nothing for it.
+func TestWorkerWritesTheBindingsOfAMoveBackAfterAnOlderListerItem(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addNamespace(tenantNamespace("ns-a", "p-beta"))
+	for _, role := range accountRoles {
+		fake.addRoleBinding("ns-a", accountBinding("RoleBinding", roleBindingName(role), "ns-a",
+			role.clusterRole, acctCluster, "p-alpha", "uid-alpha", role))
+	}
+	syncer, _ := newAccountsSyncer(t, fake)
+	syncer.setAccounts(acctCluster, accountState{
+		projects:   []string{"p-acct"},
+		namespaces: map[string]string{"p-alpha": "uid-alpha", "p-beta": "uid-beta"},
+		settled:    map[string]string{"ns-a": settledKey("p-alpha", "uid-alpha", "uid-ns-a")},
+	})
+	syncer.setClusters(map[string]map[string]project{acctCluster: {
+		"p-alpha": {ID: acctCluster + ":p-alpha", ClusterID: acctCluster, Name: "p-alpha"},
+		"p-beta":  {ID: acctCluster + ":p-beta", ClusterID: acctCluster, Name: "p-beta"},
+	}})
+
+	step, stop := workSteps(t, syncer)
+	step(patchItem{target: tenantNamespace("ns-a", "p-beta"), origin: originWatch})
+	step(patchItem{target: tenantNamespace("ns-a", "p-alpha"), origin: originProject})
+	fake.mutateNamespace("ns-a", func(ns *namespace) {
+		ns.Metadata.Labels[projectLabel] = "p-alpha"
+		ns.Metadata.Annotations[projectAnnotation] = acctCluster + ":p-alpha"
+	})
+	step(patchItem{target: tenantNamespace("ns-a", "p-alpha"), origin: originWatch})
+	stop()
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for _, role := range accountRoles {
+		b := fake.roleBindings["ns-a"][roleBindingName(role)]
+		if len(b.Subjects) != 1 || b.Subjects[0].Namespace != accountNamespace(acctCluster, "p-alpha") {
+			t.Errorf("subjects of %s after the move back = %v, want the account namespace of p-alpha", roleBindingName(role), b.Subjects)
+		}
+	}
+}
+
+// TestWorkerDropsTheBindingsOfAMoveBackAfterAnOlderListerItem checks the
+// same order of events for a project without a trusted account namespace,
+// p-gamma. After the move back, the bindings of p-beta go.
+func TestWorkerDropsTheBindingsOfAMoveBackAfterAnOlderListerItem(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addNamespace(tenantNamespace("ns-a", "p-beta"))
+	syncer, _ := newAccountsSyncer(t, fake)
+	syncer.setAccounts(acctCluster, accountState{
+		projects:   []string{"p-acct"},
+		namespaces: map[string]string{"p-beta": "uid-beta"},
+		settled:    map[string]string{},
+	})
+	syncer.setClusters(map[string]map[string]project{acctCluster: {
+		"p-beta":  {ID: acctCluster + ":p-beta", ClusterID: acctCluster, Name: "p-beta"},
+		"p-gamma": {ID: acctCluster + ":p-gamma", ClusterID: acctCluster, Name: "p-gamma", reserved: true},
+	}})
+
+	step, stop := workSteps(t, syncer)
+	step(patchItem{target: tenantNamespace("ns-a", "p-beta"), origin: originWatch})
+	step(patchItem{target: tenantNamespace("ns-a", "p-gamma"), origin: originProject})
+	fake.mutateNamespace("ns-a", func(ns *namespace) {
+		ns.Metadata.Labels[projectLabel] = "p-gamma"
+		ns.Metadata.Annotations[projectAnnotation] = acctCluster + ":p-gamma"
+	})
+	step(patchItem{target: tenantNamespace("ns-a", "p-gamma"), origin: originWatch})
+	stop()
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if got := sortedKeys(fake.roleBindings["ns-a"]); len(got) != 0 {
+		t.Errorf("role bindings in ns-a after the move back = %v, want none", got)
+	}
+}
+
+// TestWorkerCacheDropsAnEntryFromBeforeTheNamespaceListOfARun checks a
+// namespace that is deleted without an event of the worker, for example in a
+// gap of the watch. The next run does not list it.
+func TestWorkerCacheDropsAnEntryFromBeforeTheNamespaceListOfARun(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", nil)
+	fake.addNamespace(tenantNamespace("ns-a", "p-alpha"))
+	syncer, _ := newAccountsSyncer(t, fake)
+	ctx := context.Background()
+	syncer.reconcile(ctx)
+	seen := newWorkerCache()
+
+	syncer.applyAccounts(ctx, acctCluster, nil, patchItem{target: tenantNamespace("ns-gone", "p-alpha"), origin: originWatch}, seen)
+	if _, ok := seen.get("ns-gone"); !ok {
+		t.Fatal("the worker cache has no entry of ns-gone")
+	}
+	syncer.reconcile(ctx)
+	syncer.applyAccounts(ctx, acctCluster, nil, patchItem{target: tenantNamespace("ns-a", "p-alpha"), origin: originWatch}, seen)
+
+	if _, ok := seen.get("ns-gone"); ok {
+		t.Error("the worker cache keeps the entry of a namespace that the last run did not list")
+	}
+}
+
+// TestWorkerCacheKeepsAnEntryFromAfterTheNamespaceListOfARun checks a move
+// from p-alpha to p-beta that the worker handles while a run lists the
+// namespaces. The list has the namespace in p-alpha, so the run settles the
+// key of p-alpha. After a move back to p-alpha, the worker writes the
+// bindings of p-alpha again.
+func TestWorkerCacheKeepsAnEntryFromAfterTheNamespaceListOfARun(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addNamespace(tenantNamespace("ns-a", "p-beta"))
+	for _, role := range accountRoles {
+		fake.addRoleBinding("ns-a", accountBinding("RoleBinding", roleBindingName(role), "ns-a",
+			role.clusterRole, acctCluster, "p-alpha", "uid-alpha", role))
+	}
+	syncer, _ := newAccountsSyncer(t, fake)
+	state := accountState{
+		projects:   []string{"p-acct"},
+		namespaces: map[string]string{"p-alpha": "uid-alpha", "p-beta": "uid-beta"},
+		settled:    map[string]string{"ns-a": settledKey("p-alpha", "uid-alpha", "uid-ns-a")},
+	}
+	syncer.setAccounts(acctCluster, state)
+	syncer.setClusters(map[string]map[string]project{acctCluster: {
+		"p-alpha": {ID: acctCluster + ":p-alpha", ClusterID: acctCluster, Name: "p-alpha"},
+		"p-beta":  {ID: acctCluster + ":p-beta", ClusterID: acctCluster, Name: "p-beta"},
+	}})
+	ctx := context.Background()
+	seen := newWorkerCache()
+
+	state.listedAt = syncer.listSeq.Add(1)
+	syncer.applyAccounts(ctx, acctCluster, nil, patchItem{target: tenantNamespace("ns-a", "p-beta"), origin: originWatch}, seen)
+	syncer.setAccounts(acctCluster, state)
+	fake.mutateNamespace("ns-a", func(ns *namespace) {
+		ns.Metadata.Labels[projectLabel] = "p-alpha"
+		ns.Metadata.Annotations[projectAnnotation] = acctCluster + ":p-alpha"
+	})
+	syncer.applyAccounts(ctx, acctCluster, nil, patchItem{target: tenantNamespace("ns-a", "p-alpha"), origin: originWatch}, seen)
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for _, role := range accountRoles {
+		b := fake.roleBindings["ns-a"][roleBindingName(role)]
+		if len(b.Subjects) != 1 || b.Subjects[0].Namespace != accountNamespace(acctCluster, "p-alpha") {
+			t.Errorf("subjects of %s after the move back = %v, want the account namespace of p-alpha", roleBindingName(role), b.Subjects)
 		}
 	}
 }

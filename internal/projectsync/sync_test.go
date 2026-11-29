@@ -2,6 +2,7 @@ package projectsync
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -532,6 +533,75 @@ func TestReconcileRewritesARecordAboveTheBound(t *testing.T) {
 	const want = `{"metadata":{"annotations":{"managed.drover.evil8.io/synced-labels":"cost-center"}}}`
 	if got := patches[0].body; got != want {
 		t.Errorf("patch of alpha-filled = %s, want %s", got, want)
+	}
+}
+
+func TestPruneKeepsNoValueAboveTheLimit(t *testing.T) {
+	t.Parallel()
+	const nameAnnotation = "example.com/project-display-name"
+	big := strings.Repeat("x", maxValue+1)
+	rancher := newFakeRancher(t)
+	syncer, _ := newSyncer(t, rancher, tokenFile(t, serviceToken), func(cfg *Config) {
+		cfg.NameAnnotation = nameAnnotation
+	})
+
+	var item namespace
+	item.Metadata.Name = "alpha-big"
+	item.Metadata.Annotations = map[string]string{
+		"owner":           big,
+		nameAnnotation:    big,
+		projectAnnotation: "c-1:p-alpha",
+	}
+	pruned := syncer.pruneNamespace(item)
+	if want := map[string]string{projectAnnotation: "c-1:p-alpha"}; !maps.Equal(pruned.Metadata.Annotations, want) {
+		t.Errorf("annotation keys of the namespace = %v, want %v", keysOf(pruned.Metadata.Annotations), keysOf(want))
+	}
+
+	object := `{"metadata":{"name":"p-alpha","namespace":"c-1",` +
+		`"annotations":{"owner":"` + big + `","field.cattle.io/creatorId":"` + big + `"}},` +
+		`"spec":{"clusterName":"c-1","displayName":"` + big + `"}}`
+	watched, err := syncer.decodeProject(json.RawMessage(object))
+	if err != nil {
+		t.Fatalf("decode the project: %v", err)
+	}
+	got := watched.project
+	if len(got.Name) > maxValue || len(got.CreatorID) > maxValue {
+		t.Errorf("the project keeps a display name of %d bytes and a creator of %d bytes, want at most %d",
+			len(got.Name), len(got.CreatorID), maxValue)
+	}
+	if len(got.Annotations) != 0 {
+		t.Errorf("annotation keys of the project = %v, want none", keysOf(got.Annotations))
+	}
+}
+
+func TestReconcileRemovesAnOwnedValueAboveTheLimit(t *testing.T) {
+	t.Parallel()
+	const nameAnnotation = "example.com/project-display-name"
+	big := strings.Repeat("x", maxValue+1)
+	project := `{"id":"c-1:p-alpha","clusterId":"c-1","name":"` + big + `",` +
+		`"labels":{"cost-center":"cc-1"},` +
+		`"annotations":{"owner":"` + big + `","managed.drover.evil8.io/namespace-count":"1"}}`
+	page := `{"kind":"NamespaceList","items":[{"metadata":{"name":"alpha-big","resourceVersion":"40",` +
+		`"labels":{"field.cattle.io/projectId":"p-alpha","cost-center":"cc-1"},` +
+		`"annotations":{"owner":"` + big + `",` + strconv.Quote(nameAnnotation) + `:"` + big + `",` +
+		`"field.cattle.io/projectId":"c-1:p-alpha",` +
+		`"managed.drover.evil8.io/synced-annotations":"` + nameAnnotation + `,owner",` +
+		`"managed.drover.evil8.io/synced-labels":"cost-center"}}}]}`
+	rancher := newFakeRancher(t, servingProjects(project), listing("c-1", map[string]string{"": page}))
+	syncer, _ := newSyncer(t, rancher, tokenFile(t, serviceToken), func(cfg *Config) {
+		cfg.NameAnnotation = nameAnnotation
+	})
+
+	syncer.reconcile(context.Background())
+
+	patches := requestsOfPath(rancher, alphaListPath+"/alpha-big")
+	if len(patches) != 1 {
+		t.Fatalf("patch requests of alpha-big = %d, want 1", len(patches))
+	}
+	const want = `{"metadata":{"annotations":{"example.com/project-display-name":null,` +
+		`"managed.drover.evil8.io/synced-annotations":null,"owner":null}}}`
+	if got := patches[0].body; got != want {
+		t.Errorf("patch of alpha-big = %s, want %s", got, want)
 	}
 }
 

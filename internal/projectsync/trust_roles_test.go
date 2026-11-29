@@ -280,6 +280,73 @@ func TestListProjectDeletesTheLoginRoleOfARemovedStatement(t *testing.T) {
 	}
 }
 
+func TestListProjectWritesNoLoginRoleAfterAFailedPolicyWrite(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	setup.bao.addMount("kubernetes/c-1")
+	setup.bao.setPolicy(policyNameOf("p-alpha", "project-member"), "path \"*\" {\n  capabilities = [\"sudo\"]\n}\n")
+	setup.bao.fail("sys/policies/acl/"+policyNameOf("p-alpha", "project-member"), http.StatusInternalServerError)
+	markedProject(fake, "p-acct")
+	var space namespace
+	space.Metadata.Name, space.Metadata.UID = openbaoNamespace, "uid-bao"
+	space.Metadata.Annotations = map[string]string{projectAnnotation: acctCluster + ":p-acct"}
+	fake.addNamespace(space)
+	setup.syncer.setAccounts(acctCluster, accountState{projects: []string{"p-acct"}, openbao: "uid-bao"})
+	setup.syncer.setClusters(map[string]map[string]project{acctCluster: {}})
+
+	listTrustProject(t, setup, "p-alpha")
+
+	if _, ok := setup.bao.login(githubMount, "c-1_p-alpha_deploy"); ok {
+		t.Error("the service wrote the login role after a failed write of its policy")
+	}
+	status, _ := fake.projectAnnotation("p-alpha", trustStatusKey)
+	if want := `{"name":"deploy","ready":false,"reason":"WriteFailed"`; !strings.Contains(status, want) {
+		t.Errorf("status = %s, want %s", status, want)
+	}
+}
+
+// TestReconcileLeavesALoginRoleWhosePolicyHasTheTextOfAnotherWriter checks a
+// policy of the service that has the text of another writer after a restart.
+// The service keeps that text, writes the reason WriteFailed, and neither
+// writes nor deletes the login role that names the policy, because a login
+// role of that writer can name the same policy.
+func TestReconcileLeavesALoginRoleWhosePolicyHasTheTextOfAnotherWriter(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	setup.syncer.reconcile(context.Background())
+	if _, ok := setup.bao.login(githubMount, "c-1_p-alpha_deploy"); !ok {
+		t.Fatal("the first run wrote no login role")
+	}
+
+	foreign := "path \"secret/*\" {\n  capabilities = [\"read\"]\n}\n"
+	setup.bao.setPolicy(policyNameOf("p-alpha", "project-member"), foreign)
+	w := setup.syncer.openbao
+	w.mu.Lock()
+	w.verified = make(map[string]map[string]time.Time)
+	w.credentials = make(map[string]map[string]error)
+	w.logins = nil
+	w.mu.Unlock()
+	setup.bao.reset()
+	setup.syncer.reconcile(context.Background())
+
+	if got, _ := setup.bao.policy(policyNameOf("p-alpha", "project-member")); got != foreign {
+		t.Errorf("policy = %q, want the text of the other writer", got)
+	}
+	for _, req := range setup.bao.loginRequests() {
+		if req.method != http.MethodGet {
+			t.Errorf("%s %s, want no write of a login role", req.method, req.path)
+		}
+	}
+	status, _ := fake.projectAnnotation("p-alpha", trustStatusKey)
+	if want := `{"name":"deploy","ready":false,"reason":"WriteFailed"`; !strings.Contains(status, want) {
+		t.Errorf("status = %s, want %s", status, want)
+	}
+}
+
 // trustProjectFrame returns the Project object p-alpha of acctCluster with
 // annotations, as a project watch event has it.
 func trustProjectFrame(t *testing.T, annotations map[string]string) json.RawMessage {
@@ -384,8 +451,8 @@ func TestReconcileDeletesTheStaleLoginRoles(t *testing.T) {
 	if got, want := setup.bao.loginNames(awsAuthPath), []string{"admin-deploy", "c-1_ops_team_ci", "c-1_p-acct_ci", "p-alpha_old"}; !slices.Equal(got, want) {
 		t.Errorf("AWS roles = %v, want %v", got, want)
 	}
-	// The service reads a role only before it asks Rancher for a project that
-	// neither the run nor the project watch has.
+	// The service reads a role before a delete, and before it asks Rancher
+	// for a project that neither the run nor the project watch has.
 	var reads []string
 	for _, req := range setup.bao.loginRequests() {
 		if req.method == http.MethodGet && req.query.Get("list") != "true" {
@@ -393,7 +460,7 @@ func TestReconcileDeletesTheStaleLoginRoles(t *testing.T) {
 		}
 	}
 	slices.Sort(reads)
-	if want := []string{"c-1_infra_deploy", "c-1_p-gone_ci", "c-1_p-moved_ci", "c-1_p-new_ci", "c-1_p-other_ci"}; !slices.Equal(reads, want) {
+	if want := []string{"c-1_infra_deploy", "c-1_p-alpha_old", "c-1_p-gone_ci", "c-1_p-moved_ci", "c-1_p-new_ci", "c-1_p-other_ci"}; !slices.Equal(reads, want) {
 		t.Errorf("reads of login roles = %v, want %v", reads, want)
 	}
 	for project, want := range map[string]int{"p-gone": 1, "p-new": 1, "infra": 0, "p-other": 0, "p-moved": 0} {
@@ -417,6 +484,72 @@ func TestReconcileDeletesTheStaleLoginRoles(t *testing.T) {
 	}
 	if !strings.Contains(logs, "errors=0") {
 		t.Errorf("the run has errors:\n%s", logs)
+	}
+}
+
+// TestReconcileKeepsALoginRoleOfAnotherWriterWithTheNameOfAProject checks a
+// login role of another writer whose name has the form of the service, for a
+// project that a cluster member created with that name.
+func TestReconcileKeepsALoginRoleOfAnotherWriterWithTheNameOfAProject(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("infra", nil)
+	setup := newTrustSetup(t, fake)
+	admin := map[string]any{"token_policies": []any{"admin"}}
+	setup.bao.setLogin(githubMount, "c-1_infra_deploy", admin)
+
+	setup.syncer.reconcile(context.Background())
+
+	if got, ok := setup.bao.login(githubMount, "c-1_infra_deploy"); !ok || !reflect.DeepEqual(got, admin) {
+		t.Errorf("login role c-1_infra_deploy = %v, present %v; want the role of the other writer", got, ok)
+	}
+	line := `level=DEBUG msg="the login role has no policy of the service, so the service keeps it" mount=auth/jwt/github name=c-1_infra_deploy`
+	if !strings.Contains(setup.logs.String(), line) {
+		t.Errorf("no line %s:\n%s", line, setup.logs.String())
+	}
+}
+
+// TestReconcileKeepsALoginRoleWithAPolicyOfAnotherWriter checks a login role
+// of another writer whose first policy has the name of a policy of the
+// service, and the text of the other writer.
+func TestReconcileKeepsALoginRoleWithAPolicyOfAnotherWriter(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("grafana", nil)
+	setup := newTrustSetup(t, fake)
+	operatorObjects(setup.bao)
+	setup.bao.setLogin(githubMount, "c-1_grafana_dashboards", map[string]any{
+		"role_type":      "jwt",
+		"token_policies": []any{policyNameOf("grafana", "project-member")},
+	})
+
+	setup.syncer.reconcile(context.Background())
+
+	if _, ok := setup.bao.login(githubMount, "c-1_grafana_dashboards"); !ok {
+		t.Error("the service deleted the login role of the other writer")
+	}
+}
+
+// TestProjectEventKeepsALoginRoleOfAnotherWriterInTheStatus checks a status
+// that names a login role of another writer with the name form of the
+// project. A tenant can edit the status when the admission policy is off.
+func TestProjectEventKeepsALoginRoleOfAnotherWriterInTheStatus(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	setup.syncer.reconcile(context.Background())
+
+	admin := map[string]any{"token_policies": []any{"admin"}}
+	setup.bao.setLogin(githubMount, "c-1_p-alpha_ops", admin)
+	status := `{"statements":[{"name":"ops","ready":true,"login":{"path":"auth/jwt/github","role":"c-1_p-alpha_ops"}}]}`
+	fake.editProject("p-alpha", func(p *storedProject) { p.annotations[trustStatusKey] = status })
+	setup.bao.reset()
+
+	listTrustProject(t, setup, "p-alpha")
+
+	if got, ok := setup.bao.login(githubMount, "c-1_p-alpha_ops"); !ok || !reflect.DeepEqual(got, admin) {
+		t.Errorf("login role c-1_p-alpha_ops = %v, present %v; want the role of the other writer", got, ok)
 	}
 }
 
@@ -702,6 +835,9 @@ func TestProjectEventDeletesEachRoleOfALongStatusOnce(t *testing.T) {
 	entries := make([]string, 0, 3000)
 	for i := range 3000 {
 		entries = append(entries, fmt.Sprintf(`{"name":"s","ready":true,"login":{"path":"auth/aws","role":"c-1_p-alpha_s%d"}}`, i%10))
+	}
+	for i := range 10 {
+		setup.bao.setLogin(awsAuthPath, fmt.Sprintf("c-1_p-alpha_s%d", i), map[string]any{"token_policies": []any{"kubernetes-c-1-p-alpha-read-only"}})
 	}
 	// The status is above the size limit of a status from Rancher, so the
 	// test puts it into the snapshot directly.

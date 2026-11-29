@@ -78,8 +78,12 @@ type accountState struct {
 	// settled maps a namespace name to the key that the worker compares: the
 	// project, the uid of its account namespace, and the uid of the namespace,
 	// from the last run. The worker skips a namespace whose key is unchanged
-	// since that run, so a watch replay after a restart costs no request.
+	// since that run, so a watch replay after a restart costs no request. It
+	// does not skip a namespace that it handled itself.
 	settled map[string]string
+	// listedAt is the list sequence at the start of the namespace list of
+	// the last run. The worker drops each cache entry from before it.
+	listedAt uint64
 	// openbao is the uid of the OpenBao namespace when the last run trusted
 	// it, and "" otherwise. The lister gives it to the OpenBao RoleBinding of
 	// a project as owner.
@@ -344,7 +348,7 @@ func (s *Syncer) accountChanged(ctx context.Context, run *counters, cluster, kin
 // syncAccounts reconciles the accounts of every project of one cluster.
 // namespaces are every namespace of the cluster. It returns the OpenBao target
 // of the cluster when the run keeps the OpenBao objects, and nil otherwise.
-func (s *Syncer) syncAccounts(ctx context.Context, token, cluster string, projects map[string]project, namespaces []namespace, run *counters) *openbaoTarget {
+func (s *Syncer) syncAccounts(ctx context.Context, token, cluster string, projects map[string]project, namespaces []namespace, listedAt uint64, run *counters) *openbaoTarget {
 	before, _ := s.accountsOf(cluster)
 	// The lister writes the OpenBao RoleBinding with the uid of the view, so a
 	// run that ends before its own check must not keep that uid.
@@ -432,7 +436,7 @@ func (s *Syncer) syncAccounts(ctx context.Context, token, cluster string, projec
 			if member.Metadata.DeletionTimestamp != "" {
 				continue
 			}
-			s.ensureRoleBindings(ctx, token, cluster, member.Metadata.Name, name, uid, roleBindingsIn[member.Metadata.Name], run)
+			s.ensureRoleBindings(ctx, token, cluster, member, name, uid, roleBindingsIn[member.Metadata.Name], true, run)
 		}
 	}
 	// The lister can reach a project that is newer than the project list of
@@ -470,7 +474,7 @@ func (s *Syncer) syncAccounts(ctx context.Context, token, cluster string, projec
 			settled[item.Metadata.Name] = settledKey(name, "", item.Metadata.UID)
 		}
 	}
-	s.storeAccounts(cluster, accountState{projects: owners, namespaces: trusted, settled: settled, openbao: space}, before, denied)
+	s.storeAccounts(cluster, accountState{projects: owners, namespaces: trusted, settled: settled, listedAt: listedAt, openbao: space}, before, denied)
 	stored = true
 
 	s.sweepAccountNamespaces(ctx, token, cluster, projects, self, owners, namespaces, trusted, clusterBindingsOf, roleBindingsOf, run)
@@ -699,13 +703,47 @@ func (s *Syncer) ensureClusterBindings(ctx context.Context, token, cluster, name
 }
 
 // ensureRoleBindings reconciles the role bindings of project name in the
-// namespace nsName. existing are the bindings with the role label in it.
-func (s *Syncer) ensureRoleBindings(ctx context.Context, token, cluster, nsName, name, uid string, existing []binding, run *counters) {
+// namespace member. existing are the bindings with the role label in it. With
+// check, it reads the namespace before the first write, and it writes nothing
+// when sameNamespace is false. It returns false when it stopped at that check.
+func (s *Syncer) ensureRoleBindings(ctx context.Context, token, cluster string, member namespace, name, uid string, existing []binding, check bool, run *counters) bool {
+	nsName := member.Metadata.Name
 	collection := roleBindingsPath(cluster, nsName)
 	for _, role := range accountRoles {
 		want := accountBinding("RoleBinding", roleBindingName(role), nsName, role.clusterRole, cluster, name, uid, role)
-		s.reconcileBinding(ctx, token, cluster, collection, want, findBinding(existing, want.Metadata.Name), name, run)
+		have := findBinding(existing, want.Metadata.Name)
+		if have != nil && have.RoleRef == want.RoleRef && sameBinding(*have, want) {
+			continue
+		}
+		if check {
+			if !s.sameNamespace(ctx, token, cluster, member, run) {
+				return false
+			}
+			check = false
+		}
+		s.reconcileBinding(ctx, token, cluster, collection, want, have, name, run)
 	}
+	return true
+}
+
+// sameNamespace reads the namespace of item again, and reports whether it
+// still has the uid and the project of item. A list or a queue item can be
+// older than the namespace. A namespace can be deleted and created again with
+// the same name in another project, and a role binding of the old project
+// would then grant its rights in a namespace of the other project.
+func (s *Syncer) sameNamespace(ctx context.Context, token, cluster string, item namespace, run *counters) bool {
+	var fresh namespace
+	found, err := s.getObject(ctx, token, namespacePath(cluster, item.Metadata.Name), &fresh)
+	if err != nil {
+		s.accountFailure(ctx, run, "the namespace request failed", err, "cluster", cluster, "namespace", item.Metadata.Name)
+		return false
+	}
+	if found && fresh.Metadata.UID == item.Metadata.UID && projectOf(fresh, cluster) == projectOf(item, cluster) {
+		return true
+	}
+	s.logger.DebugContext(ctx, "the namespace changed after the list, so the service writes no role binding in it",
+		"cluster", cluster, "namespace", item.Metadata.Name)
+	return false
 }
 
 func findBinding(items []binding, name string) *binding {
@@ -1067,31 +1105,72 @@ func (s *Syncer) openbaoNamespaceLive(ctx context.Context, token, cluster string
 	return false
 }
 
+// workerCache is the cache of the worker of one cluster. It has, per
+// namespace, the key of settledKey that the role bindings of the namespace
+// follow, and the list sequence at the time of the entry.
+type workerCache struct {
+	entries map[string]cacheEntry
+	// pruned is the list sequence of the last prune.
+	pruned uint64
+}
+
+type cacheEntry struct {
+	key string
+	at  uint64
+}
+
+func newWorkerCache() *workerCache {
+	return &workerCache{entries: make(map[string]cacheEntry)}
+}
+
+func (c *workerCache) get(name string) (string, bool) {
+	entry, ok := c.entries[name]
+	return entry.key, ok
+}
+
+// prune drops every entry from before the start of the namespace list with
+// the sequence listedAt. The run sets the role bindings of each listed
+// namespace after that start, so such an entry is no longer necessary. An
+// entry of a namespace that the list does not have is an entry of a deleted
+// namespace. An entry from after the start stays, because the list can be
+// older than the work of that entry.
+func (c *workerCache) prune(listedAt uint64) {
+	if listedAt <= c.pruned {
+		return
+	}
+	c.pruned = listedAt
+	maps.DeleteFunc(c.entries, func(_ string, entry cacheEntry) bool { return entry.at < listedAt })
+}
+
+// remember stores key for the namespace name, with the current list sequence.
+func (s *Syncer) remember(seen *workerCache, name, key string) {
+	seen.entries[name] = cacheEntry{key: key, at: s.listSeq.Load()}
+}
+
 // applyAccounts brings the role bindings of one namespace of the queue up to
-// date. seen is the cache of the worker: the project, the account namespace
-// uid, and the namespace uid that the role bindings of a namespace follow. A
-// namespace with the name of an account namespace outside the account
-// projects also puts that project on the project queue, so that the lister
-// checks it.
-func (s *Syncer) applyAccounts(ctx context.Context, cluster string, watch *clusterWatch, item patchItem, seen map[string]string) {
+// date. seen is the cache of the worker. A namespace with the name of an
+// account namespace outside the account projects also puts that project on
+// the project queue, so that the lister checks it.
+func (s *Syncer) applyAccounts(ctx context.Context, cluster string, watch *clusterWatch, item patchItem, seen *workerCache) {
 	nsName := item.target.Metadata.Name
 	if item.deleted {
-		delete(seen, nsName)
+		delete(seen.entries, nsName)
 		return
 	}
 	state, ok := s.accountsOf(cluster)
 	if !ok {
 		return
 	}
+	seen.prune(state.listedAt)
 	projects := s.projectsOf(cluster)
 	name := projectOf(item.target, cluster)
 	uid := state.namespaces[name]
 	key := settledKey(name, uid, item.target.Metadata.UID)
-	if cached, ok := seen[nsName]; ok && cached == key {
+	if cached, ok := seen.get(nsName); ok && cached == key {
 		return
 	}
 	if slices.Contains(state.projects, name) {
-		seen[nsName] = key
+		s.remember(seen, nsName, key)
 		return
 	}
 	if target, ok := accountProjectOf(cluster, nsName); ok && watch != nil {
@@ -1101,8 +1180,11 @@ func (s *Syncer) applyAccounts(ctx context.Context, cluster string, watch *clust
 			watch.projects.put(target)
 		}
 	}
-	if state.settled[nsName] == key {
-		seen[nsName] = key
+	// The run settles a namespace from its list. After the worker handled the
+	// namespace, the role bindings are the result of that work, also when the
+	// list of the run is older and has the current key.
+	if _, handled := seen.get(nsName); !handled && state.settled[nsName] == key {
+		s.remember(seen, nsName, key)
 		return
 	}
 	// A project that the run or the lister did not reach yet keeps its own
@@ -1123,14 +1205,31 @@ func (s *Syncer) applyAccounts(ctx context.Context, cluster string, watch *clust
 		s.accountFailure(ctx, nil, "the role binding list request failed", err, "cluster", cluster, "namespace", nsName)
 		return
 	}
+	// The list of the lister can be older than the namespace. A watch item
+	// is the newest state, and a later event of the namespace follows it.
+	// When the check stops the work, the role bindings are not the result of
+	// key. The empty entry is equal to no key. It still prevents the settled
+	// shortcut, because the entry exists.
+	check := item.origin == originProject
 	if uid != "" {
-		s.ensureRoleBindings(ctx, token, cluster, nsName, name, uid, existing, nil)
+		if !s.ensureRoleBindings(ctx, token, cluster, item.target, name, uid, existing, check, nil) {
+			s.remember(seen, nsName, "")
+			return
+		}
 	} else {
 		for _, b := range existing {
-			if managedRoleBinding(b) && (!waiting || b.Metadata.Labels[accountProjectKey] != name) {
-				s.dropBinding(ctx, token, cluster, roleBindingsPath(cluster, nsName), b, b.Metadata.Labels[accountProjectKey], nil)
+			if !managedRoleBinding(b) || (waiting && b.Metadata.Labels[accountProjectKey] == name) {
+				continue
 			}
+			if check {
+				if !s.sameNamespace(ctx, token, cluster, item.target, nil) {
+					s.remember(seen, nsName, "")
+					return
+				}
+				check = false
+			}
+			s.dropBinding(ctx, token, cluster, roleBindingsPath(cluster, nsName), b, b.Metadata.Labels[accountProjectKey], nil)
 		}
 	}
-	seen[nsName] = key
+	s.remember(seen, nsName, key)
 }

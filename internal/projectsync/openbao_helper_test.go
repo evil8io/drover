@@ -39,6 +39,8 @@ type fakeOpenBao struct {
 	loginStatus int
 	// missing is the status that a config write of a cluster answers, as for
 	// a mount that does not exist: 404, or 400 as an older server answers.
+	// With 400, every request under a mount that does not exist also answers
+	// 400, as an older server does.
 	missing  map[string]int
 	mounts   map[string]string
 	configs  map[string]map[string]any
@@ -204,6 +206,11 @@ func (f *fakeOpenBao) servePolicy(w http.ResponseWriter, r *http.Request, name s
 func (f *fakeOpenBao) serveEngine(w http.ResponseWriter, r *http.Request, rest string, list bool, body []byte) {
 	cluster, sub, _ := strings.Cut(rest, "/")
 	if _, ok := f.mounts["kubernetes/"+cluster]; !ok {
+		if f.missing[cluster] == http.StatusBadRequest {
+			writeJSON(w, http.StatusBadRequest, map[string][]string{"errors": {
+				fmt.Sprintf("no handler for route '%s'", "kubernetes/"+rest)}})
+			return
+		}
 		f.noHandler(w, "kubernetes/"+rest)
 		return
 	}

@@ -20,6 +20,7 @@ Rancher does not copy the labels and the annotations of a project to the namespa
 - **The display name as an annotation.** Set `--name-annotation` to an annotation key. project-sync then writes the display name of the project to that annotation, on each namespace of the project.
 - **The display name as a label.** Set `--name-label` to a label key. project-sync then writes the display name to that label. Fewer characters are permitted in a label value than in a display name, so project-sync replaces each character outside `[A-Za-z0-9._-]` with `-`. It also cuts the value to 63 characters. When the display name does not contain a letter or a digit, project-sync does not write the label.
 - **Refused keys.** project-sync refuses a key under `cattle.io`, `kubernetes.io`, `k8s.io`, or `managed.drover.evil8.io`.
+- **Size limit.** project-sync does not copy a display name or an annotation value larger than 4096 bytes. It removes such a value from a namespace when it wrote the key there.
 
 project-sync also writes the number of namespaces of each project to the annotation `managed.drover.evil8.io/namespace-count` on the Project object. A policy in the drover chart depends on this annotation. With that policy, Kyverno denies the delete of a project that still has namespaces. When your deployment tool reports this annotation as drift, configure the tool to ignore the key.
 
@@ -51,6 +52,7 @@ With `--openbao-address`, project-sync configures the Kubernetes secrets engine 
 - OpenBao connects to a cluster through the Rancher proxy. For this connection, project-sync gives OpenBao a ServiceAccount token. project-sync replaces that token when half of its lifetime remains.
 - A credential is valid for 15 minutes by default. A client can request a maximum of 2 hours. The flags are `--openbao-credential-ttl` and `--openbao-credential-max-ttl`.
 - When a project or a cluster is removed from Rancher, project-sync removes its roles, its policies, and its mount from OpenBao.
+- project-sync does not overwrite a role or a policy of another writer that has the name of a role or a policy of a project. It writes a warning. The project role then does not get credentials or login roles.
 
 A client requests a token with this command:
 

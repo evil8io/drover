@@ -2,6 +2,7 @@ package projectsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -1025,6 +1026,317 @@ func TestReconcileCorrectsAChangedRoleAndPolicyAfterTheReadInterval(t *testing.T
 	}
 }
 
+// operatorObjects writes a policy and a role of another writer whose names
+// are the names of the service for the project grafana: the policy of
+// project-member, and the role of read-only.
+func operatorObjects(bao *fakeOpenBao) (string, map[string]any) {
+	text := "path \"secret/grafana/*\" {\n  capabilities = [\"read\"]\n}\n"
+	data := map[string]any{"service_account_name": "grafana", "allowed_kubernetes_namespaces": []any{"monitoring"}}
+	bao.addMount("kubernetes/c-1")
+	bao.setPolicy(policyNameOf("grafana", "project-member"), text)
+	bao.setRole(acctCluster, "grafana-read-only", data)
+	return text, data
+}
+
+// assertOperatorObjects checks that the objects of operatorObjects keep the
+// values of the other writer, that the service wrote no policy for the role
+// of the other writer, and that it wrote no login role for the policy of the
+// other writer.
+func assertOperatorObjects(t *testing.T, setup *openbaoSetup, text string, data map[string]any) {
+	t.Helper()
+	if got, _ := setup.bao.policy(policyNameOf("grafana", "project-member")); got != text {
+		t.Errorf("policy of project-member = %q, want the text of the other writer", got)
+	}
+	if got, _ := setup.bao.role(acctCluster, "grafana-read-only"); !reflect.DeepEqual(got, data) {
+		t.Errorf("role grafana-read-only = %v, want the role of the other writer", got)
+	}
+	if _, ok := setup.bao.policy(policyNameOf("grafana", "read-only")); ok {
+		t.Error("the service wrote the policy for the role of the other writer")
+	}
+	if _, ok := setup.bao.login(githubMount, "c-1_grafana_deploy"); ok {
+		t.Error("the service wrote a login role with the policy of the other writer")
+	}
+	for _, line := range []string{
+		`level=WARN msg="the OpenBao policy has another writer, so the service does not write it" cluster=c-1 name=kubernetes-c-1-grafana-project-member`,
+		`level=WARN msg="the OpenBao role has another writer, so the service does not write it" cluster=c-1 name=grafana-read-only`,
+	} {
+		if !strings.Contains(setup.logs.String(), line) {
+			t.Errorf("no line %s:\n%s", line, setup.logs.String())
+		}
+	}
+}
+
+func TestReconcileKeepsTheRoleAndPolicyOfAnotherWriter(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("grafana", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	text, data := operatorObjects(setup.bao)
+
+	setup.syncer.reconcile(context.Background())
+
+	assertOperatorObjects(t, setup, text, data)
+	if got, _ := setup.bao.policy(policyNameOf("grafana", "project-owner")); got != wantPolicyText("grafana", "project-owner") {
+		t.Errorf("policy of project-owner = %q, want the policy of the service", got)
+	}
+	status, _ := fake.projectAnnotation("grafana", trustStatusKey)
+	if want := `{"name":"deploy","ready":false,"reason":"WriteFailed"`; !strings.Contains(status, want) {
+		t.Errorf("status = %s, want %s", status, want)
+	}
+}
+
+func TestListProjectKeepsTheRoleAndPolicyOfAnotherWriter(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("grafana", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	text, data := operatorObjects(setup.bao)
+	markedProject(fake, "p-acct")
+	var space namespace
+	space.Metadata.Name, space.Metadata.UID = openbaoNamespace, "uid-bao"
+	space.Metadata.Annotations = map[string]string{projectAnnotation: acctCluster + ":p-acct"}
+	fake.addNamespace(space)
+	setup.syncer.setAccounts(acctCluster, accountState{projects: []string{"p-acct"}, openbao: "uid-bao"})
+	setup.syncer.setClusters(map[string]map[string]project{acctCluster: {}})
+
+	listTrustProject(t, setup, "grafana")
+
+	assertOperatorObjects(t, setup, text, data)
+}
+
+// TestListProjectLogsNoErrorForAMissingMountOfAnOlderServer checks a project
+// event before the reconcile run creates the mount, against an older server
+// that answers 400 under a mount that does not exist.
+func TestListProjectLogsNoErrorForAMissingMountOfAnOlderServer(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	setup := newOpenBaoSetup(t, fake)
+	setup.bao.setMissing(acctCluster, http.StatusBadRequest)
+
+	listNewProject(t, setup, "uid-bao")
+
+	logs := setup.logs.String()
+	if !strings.Contains(logs, `level=INFO msg="the OpenBao mount does not exist yet" cluster=c-1 mount=kubernetes/c-1`) {
+		t.Errorf("no info line for the missing mount:\n%s", logs)
+	}
+	if strings.Contains(logs, "level=ERROR") {
+		t.Errorf("an error line for the missing mount:\n%s", logs)
+	}
+}
+
+// TestListProjectReadsAnObjectOfAnotherWriterOncePerInterval checks two
+// events of a project whose names collide with objects of another writer. A
+// project owner can edit the project in a loop.
+func TestListProjectReadsAnObjectOfAnotherWriterOncePerInterval(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("grafana", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	operatorObjects(setup.bao)
+	markedProject(fake, "p-acct")
+	var space namespace
+	space.Metadata.Name, space.Metadata.UID = openbaoNamespace, "uid-bao"
+	space.Metadata.Annotations = map[string]string{projectAnnotation: acctCluster + ":p-acct"}
+	fake.addNamespace(space)
+	setup.syncer.setAccounts(acctCluster, accountState{projects: []string{"p-acct"}, openbao: "uid-bao"})
+	setup.syncer.setClusters(map[string]map[string]project{acctCluster: {}})
+	listTrustProject(t, setup, "grafana")
+	setup.bao.reset()
+	offset := len(setup.logs.String())
+
+	setup.clock.advance(time.Minute)
+	listTrustProject(t, setup, "grafana")
+
+	requests := setup.bao.all()
+	for _, path := range []string{
+		"/v1/sys/policies/acl/" + policyNameOf("grafana", "project-member"),
+		"/v1/kubernetes/c-1/roles/grafana-read-only",
+	} {
+		if got := countRequests(requests, http.MethodGet, path); got != 0 {
+			t.Errorf("reads of %s in the second event = %d, want 0", path, got)
+		}
+	}
+	if logs := setup.logs.String()[offset:]; strings.Contains(logs, "has another writer") {
+		t.Errorf("the second event wrote a conflict line:\n%s", logs)
+	}
+	if _, ok := setup.bao.login(githubMount, "c-1_grafana_deploy"); ok {
+		t.Error("the second event wrote the login role for the policy of the other writer")
+	}
+}
+
+func TestReconcileUpdatesTheRoleAndPolicyOfAnEarlierRelease(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", nil)
+	setup := newOpenBaoSetup(t, fake)
+	setup.bao.addMount("kubernetes/c-1")
+	old := wantRoleData("p-alpha", "read-only")
+	old["allowed_kubernetes_namespaces"] = []any{"drover-p-alpha"}
+	old["token_max_ttl"] = float64(3600)
+	setup.bao.setRole(acctCluster, "p-alpha-read-only", old)
+	setup.bao.setPolicy(policyNameOf("p-alpha", "read-only"), legacyPolicyText("p-alpha", "read-only"))
+
+	setup.syncer.reconcile(context.Background())
+
+	assertCredentials(t, setup.bao, "p-alpha")
+	if logs := setup.logs.String(); !strings.Contains(logs, "errors=0") {
+		t.Errorf("the run has errors:\n%s", logs)
+	}
+}
+
+// policyOfAnotherWriterAfterADelete runs three steps. The service writes the
+// policies of the project grafana. The project is deleted, and the run that
+// deletes its policies ends early for the cluster after a failed mount read.
+// Another writer then writes a policy with a free name of grafana, and the
+// project grafana is created again. It returns the name and the text of that
+// policy.
+func policyOfAnotherWriterAfterADelete(t *testing.T, earlyEnd bool) (*openbaoSetup, string, string) {
+	t.Helper()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", nil)
+	fake.addProject("grafana", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	ctx := context.Background()
+	setup.syncer.reconcile(ctx)
+	name := policyNameOf("grafana", "project-member")
+	if got, _ := setup.bao.policy(name); got != wantPolicyText("grafana", "project-member") {
+		t.Fatalf("policy after the first run = %q, want the policy of the service", got)
+	}
+
+	fake.removeProject("grafana")
+	if earlyEnd {
+		setup.bao.fail("sys/mounts/kubernetes/c-1", http.StatusInternalServerError)
+	}
+	setup.clock.advance(time.Minute)
+	setup.syncer.reconcile(ctx)
+	if _, ok := setup.bao.policy(name); ok {
+		t.Fatal("the policy of the deleted project stays")
+	}
+	setup.bao.fail("sys/mounts/kubernetes/c-1", 0)
+
+	foreign := "path \"secret/grafana/*\" {\n  capabilities = [\"read\"]\n}\n"
+	setup.bao.setPolicy(name, foreign)
+	fake.addProject("grafana", trusted(oneStatement))
+	return setup, name, foreign
+}
+
+func TestReconcileWritesNoLoginRoleForAPolicyOfAnotherWriterAfterAnEarlyEnd(t *testing.T) {
+	t.Parallel()
+	setup, name, foreign := policyOfAnotherWriterAfterADelete(t, true)
+	setup.clock.advance(time.Minute)
+	setup.syncer.reconcile(context.Background())
+
+	if got, _ := setup.bao.policy(name); got != foreign {
+		t.Errorf("policy = %q, want the text of the other writer", got)
+	}
+	if login, ok := setup.bao.login(githubMount, "c-1_grafana_deploy"); ok {
+		t.Errorf("the service wrote the login role with token_policies %v, and that policy has the text of another writer", login["token_policies"])
+	}
+}
+
+func TestReconcileKeepsAPolicyOfAnotherWriterAfterAnEarlyEnd(t *testing.T) {
+	t.Parallel()
+	setup, name, foreign := policyOfAnotherWriterAfterADelete(t, true)
+	setup.clock.advance(11 * time.Minute)
+	setup.syncer.reconcile(context.Background())
+
+	if got, _ := setup.bao.policy(name); got != foreign {
+		t.Errorf("policy = %q, want the text of the other writer", got)
+	}
+}
+
+func TestReconcileKeepsAPolicyOfAnotherWriterWithTheNameOfADeletedProject(t *testing.T) {
+	t.Parallel()
+	setup, name, foreign := policyOfAnotherWriterAfterADelete(t, false)
+	setup.clock.advance(time.Minute)
+	setup.syncer.reconcile(context.Background())
+
+	if got, _ := setup.bao.policy(name); got != foreign {
+		t.Errorf("policy = %q, want the text of the other writer", got)
+	}
+	if _, ok := setup.bao.login(githubMount, "c-1_grafana_deploy"); ok {
+		t.Error("the service wrote the login role for the policy of another writer")
+	}
+}
+
+// TestReconcileWritesNoPolicyWithoutTheRoleList checks a run whose role list
+// fails. The role grafana-read-only has another writer, and the service
+// cannot check it, so it does not write the policy of that role.
+func TestReconcileWritesNoPolicyWithoutTheRoleList(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("grafana", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	operatorObjects(setup.bao)
+	setup.bao.fail("kubernetes/c-1/roles", http.StatusInternalServerError)
+
+	setup.syncer.reconcile(context.Background())
+
+	if text, ok := setup.bao.policy(policyNameOf("grafana", "read-only")); ok {
+		t.Errorf("the service wrote the policy for the role of the other writer: %q", text)
+	}
+}
+
+// TestReconcileKeepsARoleOfAnotherWriterOfAGoneProject checks a role and a
+// policy of another writer whose names have the form of the service, for the
+// project grafana that Rancher does not have.
+func TestReconcileKeepsARoleOfAnotherWriterOfAGoneProject(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", nil)
+	setup := newOpenBaoSetup(t, fake)
+	setup.bao.addMount("kubernetes/c-1")
+	setup.bao.setRole(acctCluster, "grafana-read-only", map[string]any{
+		"service_account_name": "grafana", "allowed_kubernetes_namespaces": []any{"monitoring"},
+	})
+	setup.bao.setPolicy(policyNameOf("grafana", "read-only"), "path \"kubernetes/c-1/creds/grafana-read-only\" {\n  capabilities = [\"update\", \"read\"]\n}\n")
+	// A role of the service of the gone project p-gone, without a policy.
+	setup.bao.setRole(acctCluster, "p-gone-read-only", wantRoleData("p-gone", "read-only"))
+
+	setup.syncer.reconcile(context.Background())
+
+	if _, ok := setup.bao.role(acctCluster, "grafana-read-only"); !ok {
+		t.Error("the service deleted the role of the other writer")
+	}
+	if _, ok := setup.bao.policy(policyNameOf("grafana", "read-only")); !ok {
+		t.Error("the service deleted the policy of the other writer")
+	}
+	if _, ok := setup.bao.role(acctCluster, "p-gone-read-only"); ok {
+		t.Error("the role of the service of the gone project stays")
+	}
+	line := `level=DEBUG msg="the OpenBao role has another text, so the service keeps it" cluster=c-1 name=grafana-read-only`
+	if !strings.Contains(setup.logs.String(), line) {
+		t.Errorf("no line %s:\n%s", line, setup.logs.String())
+	}
+}
+
+// TestDeletePolicyForgetsThePolicy checks a policy that the service deletes
+// in a run that does not keep the OpenBao objects of its cluster. Another
+// writer can take the name next.
+func TestDeletePolicyForgetsThePolicy(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", nil)
+	setup := newOpenBaoSetup(t, fake)
+	setup.syncer.reconcile(context.Background())
+	name := policyNameOf("p-alpha", "read-only")
+	w := setup.syncer.openbao
+	if err := w.credentialsOf(acctCluster, name); err != nil || !w.claim(acctCluster, policyKey(name), false) {
+		t.Fatalf("the run left no entry of %s: %v", name, err)
+	}
+
+	if !setup.syncer.deletePolicy(context.Background(), acctCluster, name) {
+		t.Fatalf("the delete of %s failed", name)
+	}
+
+	if w.claim(acctCluster, policyKey(name), false) {
+		t.Error("the service still owns the name of the deleted policy")
+	}
+	if err := w.credentialsOf(acctCluster, name); !errors.Is(err, errNotChecked) {
+		t.Errorf("credentials of the deleted policy = %v, want %v", err, errNotChecked)
+	}
+}
+
 func TestReconcileDeletesTheRolesAndPoliciesOfAGoneProject(t *testing.T) {
 	t.Parallel()
 	fake := newAccountsFake(t)
@@ -1094,10 +1406,16 @@ func TestListProjectWritesTheRolesAndPoliciesOfANewProject(t *testing.T) {
 	listNewProject(t, setup, "uid-bao")
 
 	assertCredentials(t, setup.bao, "p-new")
-	for _, req := range setup.bao.all() {
-		if req.method == http.MethodGet {
-			t.Errorf("read %s in the watch path", req.path)
+	requests := setup.bao.all()
+	for _, role := range []string{"project-owner", "project-member", "read-only"} {
+		for _, path := range []string{"/v1/kubernetes/c-1/roles/p-new-" + role, "/v1/sys/policies/acl/" + policyNameOf("p-new", role)} {
+			if got := countRequests(requests, http.MethodGet, path); got != 1 {
+				t.Errorf("reads of %s in the watch path = %d, want 1 before the write", path, got)
+			}
 		}
+	}
+	if !strings.Contains(setup.logs.String(), `msg="OpenBao object changed" cluster=c-1 kind=policy action=create name=kubernetes-c-1-p-new-read-only`) {
+		t.Errorf("no create line for the policy:\n%s", setup.logs.String())
 	}
 	if got := fake.requestsOfPath(projectsPath); len(got) != 0 {
 		t.Errorf("project list requests = %d, want 0, because no reconcile run ran", len(got))
