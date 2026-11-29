@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -115,10 +116,9 @@ func (s *Service) roundTripNamespaces(req *http.Request, cluster string) (*http.
 	// A watch answer has the events in a chunked body, or in the websocket
 	// frames of an upgraded connection. An error status has no events.
 	if watch {
-		// Only the relay goroutine of the stream calls allow.
-		last := set
+		last := &lastSet{set: set}
 		allow := func(name string, labels, annotations map[string]string) bool {
-			return s.allowedNamespace(req.Context(), cluster, req.Header, &last, name, labels, annotations)
+			return s.allowedNamespace(req.Context(), cluster, req.Header, last, name, labels, annotations)
 		}
 		var relay *watchRelay
 		switch filtered.StatusCode {
@@ -139,7 +139,7 @@ func (s *Service) roundTripNamespaces(req *http.Request, cluster string) (*http.
 			handedOver = true
 		}
 		if relay != nil {
-			go s.trackNamespaceWatch(req.Context(), newNamespaceWatch(req, cluster, set, callerSelector, watchLabelSelector, selected, relay))
+			go s.trackNamespaceWatch(req.Context(), newNamespaceWatch(req, cluster, set, last, callerSelector, watchLabelSelector, selected, relay))
 		}
 	}
 	result.outcome, result.status, result.count = outcomeFiltered, filtered.StatusCode, len(set.names)
@@ -209,6 +209,7 @@ type namespaceWatch struct {
 	req     *http.Request
 	cluster string
 	relay   *watchRelay
+	last    *lastSet
 	caller  string
 
 	selector string
@@ -224,11 +225,12 @@ type namespaceWatch struct {
 	synthesize bool
 }
 
-func newNamespaceWatch(req *http.Request, cluster string, set allowedSet, caller, selector string, selected bool, relay *watchRelay) *namespaceWatch {
+func newNamespaceWatch(req *http.Request, cluster string, set allowedSet, last *lastSet, caller, selector string, selected bool, relay *watchRelay) *namespaceWatch {
 	return &namespaceWatch{
 		req:      req.Clone(req.Context()),
 		cluster:  cluster,
 		relay:    relay,
+		last:     last,
 		caller:   caller,
 		selector: selector,
 		selected: selected,
@@ -237,6 +239,28 @@ func newNamespaceWatch(req *http.Request, cluster string, set allowedSet, caller
 		synthesize: !transformsObject(filterJSONAccept(req.Header.Get("Accept"))) &&
 			caller == "" && req.URL.Query().Get("fieldSelector") == "",
 	}
+}
+
+// lastSet is the last allowed set of one namespace watch. The event filter of
+// the stream keeps the set of each fetch in it, and the tracker of the stream
+// keeps the set of each re-read in it. With the set of the event filter only,
+// a set from before a re-read can pass an event of a namespace that the
+// tracker deleted from the stream.
+type lastSet struct {
+	mu  sync.Mutex
+	set allowedSet
+}
+
+func (l *lastSet) load() allowedSet {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.set
+}
+
+func (l *lastSet) store(set allowedSet) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.set = set
 }
 
 // transformsObject reports whether an entry of accept asks for another form
@@ -287,6 +311,7 @@ func (s *Service) trackNamespaceWatch(ctx context.Context, w *namespaceWatch) {
 		if !ok {
 			continue
 		}
+		w.last.store(set)
 		if !s.followAllowedSet(ctx, w, set) {
 			return
 		}

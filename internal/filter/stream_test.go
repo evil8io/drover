@@ -257,6 +257,71 @@ func TestWatchKeepsTheLastAllowedSetWhenTheFetchIsThrottled(t *testing.T) {
 	}
 }
 
+// laterEventWatch answers a watch with a BOOKMARK event, and with the event
+// line once send closes. It keeps the stream open until the request ends.
+func laterEventWatch(send <-chan struct{}, line string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", jsonContentType)
+		w.WriteHeader(http.StatusOK)
+		writeWatchLines(w, []string{bookmarkEvent})
+		<-send
+		writeWatchLines(w, []string{line})
+		<-r.Context().Done()
+	}
+}
+
+// TestWatchDropsAnEventOfANamespaceThatTheTrackerDeleted checks that the event
+// filter does not pass an event of a namespace after the tracker sent its
+// DELETED event, when a later fetch is throttled. The event filter then
+// decides on the set of the re-read of the tracker, not on the set of the
+// start of the stream. A rate of 0.001 per second gives a burst of 1, and
+// the next token is 1000 s away.
+func TestWatchDropsAnEventOfANamespaceThatTheTrackerDeleted(t *testing.T) {
+	t.Parallel()
+	send := make(chan struct{})
+	set := newNamespaceSet(steveNamespace{name: "a"}, steveNamespace{name: "x"})
+	h := newHarnessOpt(t, listUpstream(set.handler(), laterEventWatch(send, namespaceLine(watchModified, "x", ""))),
+		shortTTL, func(cfg *Config) { cfg.FetchRate = 0.001 })
+	reader := startWatch(t, h)
+
+	set.set(steveNamespace{name: "a"})
+	h.clock.advance(1000*time.Second + defaultCacheTTL)
+	if got := nextEvent(t, reader); got != deletedLine("x") {
+		t.Fatalf("event = %q, want the DELETED event of x", got)
+	}
+	h.clock.advance(h.svc.cache.ttl)
+	close(send)
+	wantNoEvent(t, reader)
+}
+
+// TestWatchDropsAnEventAfterTheTrackerGetsA403 checks that the tracker clears
+// the last set of the stream on a 403 of the re-read, so a later throttled
+// fetch does not pass an event of a namespace of the set from before.
+func TestWatchDropsAnEventAfterTheTrackerGetsA403(t *testing.T) {
+	t.Parallel()
+	send := make(chan struct{})
+	var denied atomic.Bool
+	steve := func(w http.ResponseWriter, r *http.Request) {
+		if denied.Load() {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		steveHandler("a")(w, r)
+	}
+	h := newHarnessOpt(t, listUpstream(steve, laterEventWatch(send, namespaceLine(watchModified, "a", ""))),
+		shortTTL, func(cfg *Config) { cfg.FetchRate = 0.001 })
+	reader := startWatch(t, h)
+
+	denied.Store(true)
+	h.clock.advance(1000*time.Second + defaultCacheTTL)
+	if got := nextEvent(t, reader); got != deletedLine("a") {
+		t.Fatalf("event = %q, want the DELETED event of a", got)
+	}
+	h.clock.advance(h.svc.cache.ttl)
+	close(send)
+	wantNoEvent(t, reader)
+}
+
 func TestWatchAllowsProjectMember(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, listUpstreamWithProjects(

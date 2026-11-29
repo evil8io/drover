@@ -457,16 +457,16 @@ func TestAllowedNamespaceForgetsTheLastSetAfterADenial(t *testing.T) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 	}, namespaceListHandler), func(cfg *Config) { cfg.FetchRatePerCaller = 0.04 })
 	ctx := context.Background()
-	last := allowedSet{names: []string{"a"}}
+	last := &lastSet{set: allowedSet{names: []string{"a"}}}
 
-	if h.svc.allowedNamespace(ctx, "c-1", callerHeader(), &last, "a", nil, nil) {
+	if h.svc.allowedNamespace(ctx, "c-1", callerHeader(), last, "a", nil, nil) {
 		t.Fatal("allowedNamespace = true after a 403 of the fetch, want false")
 	}
-	if len(last.names) != 0 {
-		t.Errorf("last names = %v after a 403 of the fetch, want none", last.names)
+	if names := last.load().names; len(names) != 0 {
+		t.Errorf("last names = %v after a 403 of the fetch, want none", names)
 	}
 	h.clock.advance(defaultCacheTTL)
-	if h.svc.allowedNamespace(ctx, "c-1", callerHeader(), &last, "a", nil, nil) {
+	if h.svc.allowedNamespace(ctx, "c-1", callerHeader(), last, "a", nil, nil) {
 		t.Error("allowedNamespace = true on a 429 after a 403, want false")
 	}
 	if got := h.upstream.countPath(stevePath); got != 1 {

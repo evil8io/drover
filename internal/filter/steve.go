@@ -249,7 +249,7 @@ type allowedSet struct {
 // answer, so an open stream does not drop the events of the caller while
 // another caller empties the shared limit. allowedNamespace keeps each new
 // set in last, and an empty set after a denial.
-func (s *Service) allowedNamespace(ctx context.Context, cluster string, header http.Header, last *allowedSet, name string, labels, annotations map[string]string) bool {
+func (s *Service) allowedNamespace(ctx context.Context, cluster string, header http.Header, last *lastSet, name string, labels, annotations map[string]string) bool {
 	set, denied, err := s.allowed(ctx, cluster, header)
 	switch {
 	case err != nil:
@@ -258,12 +258,12 @@ func (s *Service) allowedNamespace(ctx context.Context, cluster string, header h
 		throttled := denied.StatusCode == http.StatusTooManyRequests
 		_ = denied.Body.Close()
 		if !throttled {
-			*last = allowedSet{}
+			last.store(allowedSet{})
 			return false
 		}
-		set = *last
+		set = last.load()
 	default:
-		*last = set
+		last.store(set)
 	}
 	if slices.Contains(set.names, name) {
 		return true
