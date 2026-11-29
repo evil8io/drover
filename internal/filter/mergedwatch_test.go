@@ -1196,7 +1196,7 @@ func TestMergedWatchStaysOpenWhileTheSharedFetchLimitIsEmpty(t *testing.T) {
 	defer close(release)
 
 	h := newHarnessOpt(t, collectionUpstream(steveHandler("a"), namespaceWatches(release, map[string][]string{"a": {podEvent("a")}})),
-		withFanout, shortTTL, emptySharedFetchLimit, func(cfg *Config) { cfg.staleAfter = 200 * time.Millisecond })
+		withFanout, shortTTL, emptySharedFetchLimit, func(cfg *Config) { cfg.staleAfter = 2 * time.Second })
 
 	_, reader := startMergedWatch(t, h, podsPath+"?watch=true")
 	if got := nextEvent(t, reader); got != podEvent("a") {

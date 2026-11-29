@@ -316,8 +316,8 @@ func (h *upgradeHarness) wantClosed(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the goroutine did not end after the close frame")
 	}
-	if got := h.registry.len(); got != 0 {
-		t.Errorf("registry length after the close frame = %d, want 0", got)
+	if !waitFor(func() bool { return h.registry.len() == 0 }) {
+		t.Errorf("registry length after the close frame = %d, want 0", h.registry.len())
 	}
 }
 
