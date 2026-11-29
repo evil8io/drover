@@ -296,6 +296,14 @@ func (s *Syncer) keepTrust(ctx context.Context, run *trustRun, cluster, name str
 		if want[key] || !s.ownsLogin(run, cluster, name, key) {
 			continue
 		}
+		own, err := s.hasOwnPolicy(ctx, key, projectRef{cluster: cluster, name: name})
+		if err != nil {
+			result.errors++
+			continue
+		}
+		if !own {
+			continue
+		}
 		if s.deleteLogin(ctx, cluster, key) {
 			result.deleted = append(result.deleted, key)
 		} else {
@@ -595,9 +603,10 @@ func (s *Syncer) refreshTrust(ctx context.Context, token string, names []string,
 // The service deletes a role of a project only when the run checked the
 // project, and the project still has the trust value of that check. When
 // neither the run nor the project watch has the project, the service deletes
-// the role only when its first token policy is a policy of the service for
-// that project, and after Rancher answers 404 for that project.
-// dropStaleLogins returns the count of errors.
+// the role only after Rancher answers 404 for that project. In both cases,
+// the first token policy of the role must be a policy of the service for that
+// project, because a cluster member can create a project with the name of a
+// role of another writer. dropStaleLogins returns the count of errors.
 func (s *Syncer) dropStaleLogins(ctx context.Context, run *trustRun, names []string, projects map[string]map[string]project, wanted, deleted map[loginKey]bool, processed map[projectRef]trustValue) int {
 	errs, foreign := 0, 0
 	gone := make(map[projectRef]bool)
@@ -618,22 +627,21 @@ func (s *Syncer) dropStaleLogins(ctx context.Context, run *trustRun, names []str
 			owner := projectRef{cluster: cluster, name: name}
 			_, known := projects[owner.cluster][owner.name]
 			_, live := s.projectsOf(owner.cluster)[owner.name]
-			switch {
-			case s.checkedAsIs(owner, processed):
-				if !s.deleteLogin(ctx, owner.cluster, key) {
-					errs++
-				}
-			case !known && !live:
-				own, err := s.hasOwnPolicy(ctx, key, owner)
-				if err != nil {
-					errs++
-					continue
-				}
-				if !own {
-					continue
-				}
-				isGone, checked := gone[owner]
-				if !checked {
+			checked := s.checkedAsIs(owner, processed)
+			if !checked && (known || live) {
+				continue
+			}
+			own, err := s.hasOwnPolicy(ctx, key, owner)
+			if err != nil {
+				errs++
+				continue
+			}
+			if !own {
+				continue
+			}
+			if !checked {
+				isGone, asked := gone[owner]
+				if !asked {
 					if isGone, err = s.projectGone(ctx, run.token, owner.cluster, owner.name); err != nil {
 						errs++
 						s.logFailure(ctx, slog.LevelError, "the project request failed", err,
@@ -642,9 +650,12 @@ func (s *Syncer) dropStaleLogins(ctx context.Context, run *trustRun, names []str
 					}
 					gone[owner] = isGone
 				}
-				if isGone && !s.deleteLogin(ctx, owner.cluster, key) {
-					errs++
+				if !isGone {
+					continue
 				}
+			}
+			if !s.deleteLogin(ctx, owner.cluster, key) {
+				errs++
 			}
 		}
 	}
@@ -656,15 +667,20 @@ func (s *Syncer) dropStaleLogins(ctx context.Context, run *trustRun, names []str
 
 // hasOwnPolicy reads the login role key, and reports whether its first token
 // policy is a policy of the service for the project ref. It returns false for
-// a role that is gone.
+// a role that is gone, and forgets the last write of that role, so that the
+// service writes the role again for a statement that comes back.
 func (s *Syncer) hasOwnPolicy(ctx context.Context, key loginKey, ref projectRef) (bool, error) {
 	var answer struct {
 		Data struct {
 			TokenPolicies []string `json:"token_policies"`
 		} `json:"data"`
 	}
-	err := s.openbao.call(ctx, http.MethodGet, key.path(), nil, nil, &answer)
+	err := takeToken(ctx)
+	if err == nil {
+		err = s.openbao.call(ctx, http.MethodGet, key.path(), nil, nil, &answer)
+	}
 	if hasOpenBaoStatus(err, http.StatusNotFound) {
+		s.openbao.forgetLogin(key)
 		return false, nil
 	}
 	if err != nil {

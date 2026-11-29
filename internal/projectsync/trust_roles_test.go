@@ -442,8 +442,8 @@ func TestReconcileDeletesTheStaleLoginRoles(t *testing.T) {
 	if got, want := setup.bao.loginNames(awsAuthPath), []string{"admin-deploy", "c-1_ops_team_ci", "c-1_p-acct_ci", "p-alpha_old"}; !slices.Equal(got, want) {
 		t.Errorf("AWS roles = %v, want %v", got, want)
 	}
-	// The service reads a role only before it asks Rancher for a project that
-	// neither the run nor the project watch has.
+	// The service reads a role before a delete, and before it asks Rancher
+	// for a project that neither the run nor the project watch has.
 	var reads []string
 	for _, req := range setup.bao.loginRequests() {
 		if req.method == http.MethodGet && req.query.Get("list") != "true" {
@@ -451,7 +451,7 @@ func TestReconcileDeletesTheStaleLoginRoles(t *testing.T) {
 		}
 	}
 	slices.Sort(reads)
-	if want := []string{"c-1_infra_deploy", "c-1_p-gone_ci", "c-1_p-moved_ci", "c-1_p-new_ci", "c-1_p-other_ci"}; !slices.Equal(reads, want) {
+	if want := []string{"c-1_infra_deploy", "c-1_p-alpha_old", "c-1_p-gone_ci", "c-1_p-moved_ci", "c-1_p-new_ci", "c-1_p-other_ci"}; !slices.Equal(reads, want) {
 		t.Errorf("reads of login roles = %v, want %v", reads, want)
 	}
 	for project, want := range map[string]int{"p-gone": 1, "p-new": 1, "infra": 0, "p-other": 0, "p-moved": 0} {
@@ -475,6 +475,51 @@ func TestReconcileDeletesTheStaleLoginRoles(t *testing.T) {
 	}
 	if !strings.Contains(logs, "errors=0") {
 		t.Errorf("the run has errors:\n%s", logs)
+	}
+}
+
+// TestReconcileKeepsALoginRoleOfAnotherWriterWithTheNameOfAProject checks a
+// login role of another writer whose name has the form of the service, for a
+// project that a cluster member created with that name.
+func TestReconcileKeepsALoginRoleOfAnotherWriterWithTheNameOfAProject(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("infra", nil)
+	setup := newTrustSetup(t, fake)
+	admin := map[string]any{"token_policies": []any{"admin"}}
+	setup.bao.setLogin(githubMount, "c-1_infra_deploy", admin)
+
+	setup.syncer.reconcile(context.Background())
+
+	if got, ok := setup.bao.login(githubMount, "c-1_infra_deploy"); !ok || !reflect.DeepEqual(got, admin) {
+		t.Errorf("login role c-1_infra_deploy = %v, present %v; want the role of the other writer", got, ok)
+	}
+	line := `level=DEBUG msg="the login role has no policy of the service, so the service keeps it" mount=auth/jwt/github name=c-1_infra_deploy`
+	if !strings.Contains(setup.logs.String(), line) {
+		t.Errorf("no line %s:\n%s", line, setup.logs.String())
+	}
+}
+
+// TestProjectEventKeepsALoginRoleOfAnotherWriterInTheStatus checks a status
+// that names a login role of another writer with the name form of the
+// project. A tenant can edit the status when the admission policy is off.
+func TestProjectEventKeepsALoginRoleOfAnotherWriterInTheStatus(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	setup.syncer.reconcile(context.Background())
+
+	admin := map[string]any{"token_policies": []any{"admin"}}
+	setup.bao.setLogin(githubMount, "c-1_p-alpha_ops", admin)
+	status := `{"statements":[{"name":"ops","ready":true,"login":{"path":"auth/jwt/github","role":"c-1_p-alpha_ops"}}]}`
+	fake.editProject("p-alpha", func(p *storedProject) { p.annotations[trustStatusKey] = status })
+	setup.bao.reset()
+
+	listTrustProject(t, setup, "p-alpha")
+
+	if got, ok := setup.bao.login(githubMount, "c-1_p-alpha_ops"); !ok || !reflect.DeepEqual(got, admin) {
+		t.Errorf("login role c-1_p-alpha_ops = %v, present %v; want the role of the other writer", got, ok)
 	}
 }
 
@@ -760,6 +805,9 @@ func TestProjectEventDeletesEachRoleOfALongStatusOnce(t *testing.T) {
 	entries := make([]string, 0, 3000)
 	for i := range 3000 {
 		entries = append(entries, fmt.Sprintf(`{"name":"s","ready":true,"login":{"path":"auth/aws","role":"c-1_p-alpha_s%d"}}`, i%10))
+	}
+	for i := range 10 {
+		setup.bao.setLogin(awsAuthPath, fmt.Sprintf("c-1_p-alpha_s%d", i), map[string]any{"token_policies": []any{"kubernetes-c-1-p-alpha-read-only"}})
 	}
 	// The status is above the size limit of a status from Rancher, so the
 	// test puts it into the snapshot directly.

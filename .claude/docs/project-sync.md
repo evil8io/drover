@@ -446,7 +446,7 @@ The last three reasons are reasons of the document. `MethodDisabled` is also the
 
 ### Rules of the service
 
-- The project watch, for a project event, and the reconcile run do the same work for a project. They parse the document and write the role of each valid statement. They delete each role that is in the last status and that does not have a valid statement. They delete only a role of the project itself, in an auth mount of the rules file. They delete each role once. Then they write the status.
+- The project watch, for a project event, and the reconcile run do the same work for a project. They parse the document and write the role of each valid statement. They delete each role that is in the last status and that does not have a valid statement. They delete only a role of the project itself, in an auth mount of the rules file, whose first token policy is a policy of the service for the project. They read the role for this check. They delete each role once. Then they write the status.
 
   The project watch does this work within seconds, after it writes the OpenBao roles and policies of the project.
 - The reconcile run does this work for every project whose OpenBao roles and policies it keeps. The run skips a project that an event deleted.
@@ -454,6 +454,7 @@ The last three reasons are reasons of the document. `MethodDisabled` is also the
   - The role name has the form `<cluster id>_<project>_<statement name>`. The project part is a DNS label. The statement part is a valid statement name. The service takes the cluster and the project from the role name.
   - The cluster is a cluster of the reconcile run.
   - The run checked the project, and the project still has the trust value of that check. Or the run and the project watch do not have the project, and Rancher answers 404 for it.
+  - The first token policy of the role is a policy of the service for the cluster and the project of the name. The service reads the role for this check, because a cluster member can create a project with the name of a role of another writer.
 
   The service keeps every other role. For the roles with another name form, it logs one debug line per run.
 - The service writes the login role of a statement only when the last check of the role and the ACL policy of its project role found no error. The reconcile run and the project watch do this check before the trust step, see [Mounts, roles, and policies](#mounts-roles-and-policies). Otherwise the statement gets the reason `WriteFailed`. After a failed request, the role of an earlier write stays. When the role or the policy belongs to another writer, the service deletes the role of an earlier write, because a token of that role gets the policy by its name.
