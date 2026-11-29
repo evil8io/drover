@@ -41,6 +41,9 @@ const (
 	// that run at the same time. With maxSteveBody, it bounds the memory of
 	// the fetches.
 	maxParallelFetches = 8
+	// maxParallelFetchesPerCaller is the part of maxParallelFetches that the
+	// fetches of one caller take at the same time.
+	maxParallelFetchesPerCaller = 2
 	// maxBoundCredentials is the bound of the binds of a credential to its
 	// user. One bind holds about 230 bytes, so the binds hold about 2.2 MiB
 	// at the bound.
@@ -437,8 +440,9 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 	key := cluster + "\n" + caller
 
 	set, resp, err := s.cache.do(ctx, key, func() (allowedSet, *http.Response, error) {
+		callerLimit := s.callers.get(caller)
 		// The caller limit runs first, so a throttled caller takes no shared token.
-		if throttled, err := s.waitFetch(ctx, s.callers.get(caller), limitCaller); throttled != nil || err != nil {
+		if throttled, err := s.waitFetch(ctx, callerLimit, limitCaller); throttled != nil || err != nil {
 			return allowedSet{throttled: limitCaller}, throttled, err
 		}
 		if sharedFetchLimited(ctx) {
@@ -446,14 +450,27 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 				return allowedSet{throttled: limitShared}, throttled, err
 			}
 		}
-		if throttled, err := s.takeFetchSlot(ctx); throttled != nil || err != nil {
-			return allowedSet{throttled: limitParallel}, throttled, err
-		}
-		defer func() { <-s.fetchSlots }()
 		// The fetch runs to its end and fills the cache, also when the caller
 		// goes away. Otherwise a caller that cancels each request costs one
 		// fetch per request.
-		set, resp, err := s.fetchAllowed(context.WithoutCancel(ctx), cluster, auth, cookie)
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), steveTimeout)
+		defer cancel()
+		// The user is known before the fetch takes a slot, so the tokens of one
+		// user share the slots of that user, also when their fetches fail.
+		user := ""
+		if _, ok := serviceAccountSubject(auth); !ok {
+			if user = s.fetchCallerName(fetchCtx, cluster, auth, cookie); user != "" {
+				s.callers.bind(caller, slotCaller(cluster, allowedSet{user: user}, header))
+			}
+		}
+		slot := s.callers.key(caller)
+		if throttled, err := s.takeFetchSlot(ctx, slot); throttled != nil || err != nil {
+			callerLimit.giveBack()
+			s.limiter.giveBack()
+			return allowedSet{throttled: limitParallel}, throttled, err
+		}
+		defer s.fetchSlots.release(slot)
+		set, resp, err := s.fetchAllowed(fetchCtx, cluster, auth, cookie, user)
 		if err == nil && resp == nil && set.user != "" {
 			s.callers.bind(caller, slotCaller(cluster, set, header))
 		}
@@ -496,28 +513,25 @@ func (s *Service) waitFetch(ctx context.Context, l *limiter, limit string) (*htt
 	return statusResponse(nil, http.StatusTooManyRequests, reasonThrottled, message), nil
 }
 
-// takeFetchSlot takes one of the slots of the fetches that run at the same
-// time. Each fetch can hold a string of maxSteveBody bytes, so without the
-// slots, a tenant with many tokens can start enough fetches to exceed the
-// memory of the service. It returns a 429 answer when no slot is free inside
-// fetchSlotWait. The caller gives the slot back to fetchSlots.
-func (s *Service) takeFetchSlot(ctx context.Context) (*http.Response, error) {
-	select {
-	case s.fetchSlots <- struct{}{}:
+// takeFetchSlot takes a slot of caller, and one of the slots of the fetches
+// of all callers that run at the same time. Each fetch can hold a string of
+// maxSteveBody bytes, so without the slots, a tenant with many tokens can
+// start enough fetches to exceed the memory of the service. Without the slots
+// of a caller, one user can take every slot. It returns a 429 answer when it
+// does not get both slots inside fetchSlotWait. The caller gives the slots
+// back to fetchSlots.
+func (s *Service) takeFetchSlot(ctx context.Context, caller string) (*http.Response, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, s.fetchSlotWait)
+	defer cancel()
+	if s.fetchSlots.acquire(waitCtx, caller) {
 		return nil, nil
-	default:
 	}
-	timer := time.NewTimer(s.fetchSlotWait)
-	defer timer.Stop()
-	select {
-	case s.fetchSlots <- struct{}{}:
-		return nil, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-timer.C:
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	s.metrics.fetchThrottled(ctx, limitParallel)
-	message := serviceName + ": the parallel fetches of the allowed set are at the limit of " + strconv.Itoa(cap(s.fetchSlots))
+	message := fmt.Sprintf("%s: the parallel fetches of the allowed set are at the limit of %d, or of %d per caller",
+		serviceName, maxParallelFetches, maxParallelFetchesPerCaller)
 	return statusResponse(nil, http.StatusTooManyRequests, reasonThrottled, message), nil
 }
 
@@ -568,13 +582,11 @@ func tokenValue(header http.Header) string {
 }
 
 // fetchAllowed reads the namespace names and the project ids of the caller,
-// over Steve and the Rancher project API. A ServiceAccount caller takes the
-// RBAC leg instead, because the Steve cluster proxy runs before the
-// ServiceAccount authenticator in the Rancher handler chain and answers 401.
-func (s *Service) fetchAllowed(ctx context.Context, cluster, auth, cookie string) (allowedSet, *http.Response, error) {
-	ctx, cancel := context.WithTimeout(ctx, steveTimeout)
-	defer cancel()
-
+// over Steve and the Rancher project API. user is the Rancher user id of the
+// caller, from fetchCallerName. A ServiceAccount caller takes the RBAC leg
+// instead, because the Steve cluster proxy runs before the ServiceAccount
+// authenticator in the Rancher handler chain and answers 401.
+func (s *Service) fetchAllowed(ctx context.Context, cluster, auth, cookie, user string) (allowedSet, *http.Response, error) {
 	if subject, ok := serviceAccountSubject(auth); ok {
 		return s.fetchRules(ctx, cluster, auth, subject)
 	}
@@ -593,8 +605,6 @@ func (s *Service) fetchAllowed(ctx context.Context, cluster, auth, cookie string
 	if err != nil {
 		return allowedSet{}, nil, err
 	}
-
-	user := s.fetchCallerName(ctx, cluster, auth, cookie)
 
 	return allowedSet{
 		names:      names,
@@ -1146,12 +1156,17 @@ func (l *limiter) wait(ctx context.Context, waitCap time.Duration) error {
 	case <-timer.C:
 		return nil
 	case <-ctx.Done():
-		l.mu.Lock()
-		l.refill()
-		l.tokens = min(l.burst, l.tokens+1)
-		l.mu.Unlock()
+		l.giveBack()
 		return ctx.Err()
 	}
+}
+
+// giveBack returns one token that a wait took, up to burst.
+func (l *limiter) giveBack() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.refill()
+	l.tokens = min(l.burst, l.tokens+1)
 }
 
 // refill adds the tokens that the time since the last refill earns, up to
@@ -1247,6 +1262,17 @@ func (c *callerLimiters) evictOldestBind() {
 		}
 	}
 	delete(c.users, oldestKey)
+}
+
+// key returns the user key of the credential key after a bind, and the
+// credential key before it.
+func (c *callerLimiters) key(credential string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if user, ok := c.users[credential]; ok {
+		return user.key
+	}
+	return credential
 }
 
 // get returns the limiter of the credential key, or the limiter of its user

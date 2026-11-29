@@ -166,9 +166,10 @@ type Service struct {
 	watches  *watchRegistry
 	clusters *clusterSet
 
-	// fetchSlots has one element per allowed-set fetch that runs.
-	// fetchSlotWait is the longest wait of a fetch for a free slot.
-	fetchSlots    chan struct{}
+	// fetchSlots has the slots of the allowed-set fetches that run, of all
+	// callers and of each caller. fetchSlotWait is the longest wait of a
+	// fetch for its slots.
+	fetchSlots    *inflightSlots
 	fetchSlotWait time.Duration
 }
 
@@ -340,7 +341,7 @@ func New(cfg Config) (*Service, error) {
 		eventWrites:              newEventWrites(),
 		contendedWriteTimeout:    contendedWriteTimeout,
 
-		fetchSlots:    make(chan struct{}, maxParallelFetches),
+		fetchSlots:    newInflightSlots(maxParallelFetches, maxParallelFetchesPerCaller),
 		fetchSlotWait: fetchWaitCap,
 	}
 	svc.proxy = &httputil.ReverseProxy{

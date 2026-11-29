@@ -66,7 +66,15 @@ func TestListFiltersAfter403(t *testing.T) {
 		t.Errorf("native labelSelector = %q, want no selector", native.query.Get("labelSelector"))
 	}
 
-	steve := requests[1]
+	identity := requests[1]
+	if identity.method != http.MethodPost || identity.path != selfSubjectReviewPath {
+		t.Errorf("caller identity request = %s %q, want POST %q", identity.method, identity.path, selfSubjectReviewPath)
+	}
+	if identity.header.Get("Authorization") != callerToken {
+		t.Errorf("caller identity Authorization = %q, want %q", identity.header.Get("Authorization"), callerToken)
+	}
+
+	steve := requests[2]
 	if steve.method != http.MethodGet || steve.path != stevePath {
 		t.Errorf("allowed set request = %s %q, want GET %q", steve.method, steve.path, stevePath)
 	}
@@ -77,20 +85,12 @@ func TestListFiltersAfter403(t *testing.T) {
 		t.Errorf("allowed set Accept = %q, want application/json", steve.header.Get("Accept"))
 	}
 
-	projects := requests[2]
+	projects := requests[3]
 	if projects.method != http.MethodGet || projects.path != projectsPath {
 		t.Errorf("project list request = %s %q, want GET %q", projects.method, projects.path, projectsPath)
 	}
 	if projects.header.Get("Authorization") != callerToken {
 		t.Errorf("project list Authorization = %q, want %q", projects.header.Get("Authorization"), callerToken)
-	}
-
-	identity := requests[3]
-	if identity.method != http.MethodPost || identity.path != selfSubjectReviewPath {
-		t.Errorf("caller identity request = %s %q, want POST %q", identity.method, identity.path, selfSubjectReviewPath)
-	}
-	if identity.header.Get("Authorization") != callerToken {
-		t.Errorf("caller identity Authorization = %q, want %q", identity.header.Get("Authorization"), callerToken)
 	}
 
 	privileged := requests[4]
@@ -578,8 +578,8 @@ func TestListSteveDeniesCallerGetsNative403(t *testing.T) {
 			}
 
 			requests := h.upstream.all()
-			if len(requests) != 2 {
-				t.Fatalf("upstream requests = %d, want 2", len(requests))
+			if len(requests) != 3 {
+				t.Fatalf("upstream requests = %d, want 3: the native list, the caller identity, and Steve", len(requests))
 			}
 			for _, request := range requests {
 				if request.header.Get("Authorization") == serviceAuth {
@@ -644,7 +644,7 @@ func TestListStevePagination(t *testing.T) {
 	if len(requests) != 6 {
 		t.Fatalf("upstream requests = %d, want 6", len(requests))
 	}
-	if got := requests[2].query.Get("continue"); got != "t1" {
+	if got := requests[3].query.Get("continue"); got != "t1" {
 		t.Errorf("second allowed set continue = %q, want t1", got)
 	}
 	want := "kubernetes.io/metadata.name in (a,b,c)"
@@ -663,11 +663,11 @@ func TestListSteveRequestExcludesManagedFields(t *testing.T) {
 	}
 
 	requests := h.upstream.all()
-	steve := requests[1]
+	steve := requests[2]
 	if got := steve.query.Get("exclude"); got != "metadata.managedFields" {
 		t.Errorf("allowed set exclude = %q, want %q", got, "metadata.managedFields")
 	}
-	projects := requests[2]
+	projects := requests[3]
 	if _, ok := projects.query["exclude"]; ok {
 		t.Error("the project list request has an exclude parameter")
 	}

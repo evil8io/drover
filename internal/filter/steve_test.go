@@ -413,7 +413,7 @@ func TestAllowedSetFetchAnswers429WithoutAFreeSlot(t *testing.T) {
 	h := newHarnessOpt(t, listUpstream(steveHandler("a"), namespaceListHandler), recordingMeter(reader))
 	h.svc.fetchSlotWait = time.Millisecond
 	for range maxParallelFetches {
-		h.svc.fetchSlots <- struct{}{}
+		h.svc.fetchSlots.global <- struct{}{}
 	}
 
 	_, denied, err := h.svc.allowed(context.Background(), "c-1", callerHeader())
@@ -427,7 +427,7 @@ func TestAllowedSetFetchAnswers429WithoutAFreeSlot(t *testing.T) {
 	if err := json.NewDecoder(denied.Body).Decode(&status); err != nil {
 		t.Fatalf("decode the status: %v", err)
 	}
-	if want := fmt.Sprintf("%s: the parallel fetches of the allowed set are at the limit of %d", serviceName, maxParallelFetches); status.Message != want {
+	if want := fmt.Sprintf("%s: the parallel fetches of the allowed set are at the limit of %d, or of %d per caller", serviceName, maxParallelFetches, maxParallelFetchesPerCaller); status.Message != want {
 		t.Errorf("message = %q, want %q", status.Message, want)
 	}
 	if got := h.upstream.countPath(stevePath); got != 0 {
@@ -498,6 +498,92 @@ func TestNamespaceProject(t *testing.T) {
 				t.Errorf("namespaceProject = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+// TestOneUserTakesAtMostItsPartOfTheFetchSlots checks that the fetches of
+// the tokens of one user take at most maxParallelFetchesPerCaller slots, also
+// on the first fetch of each token, and that another user then gets a slot.
+func TestOneUserTakesAtMostItsPartOfTheFetchSlots(t *testing.T) {
+	t.Parallel()
+	const tokens = 4
+	arrived := make(chan string, tokens+1)
+	release := make(chan struct{})
+	steve := func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		arrived <- auth
+		if strings.HasPrefix(auth, "Bearer busy-") {
+			<-release
+		}
+		steveHandler("a")(w, r)
+	}
+	identity := func(w http.ResponseWriter, r *http.Request) {
+		user := "u-other"
+		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer busy-") {
+			user = "u-busy"
+		}
+		selfSubjectReviewHandler(user)(w, r)
+	}
+	h := newHarness(t, listUpstreamFull(steve, projectsHandler(), identity, namespaceListHandler))
+
+	errs := make(chan error, tokens)
+	for i := range tokens {
+		header := http.Header{"Authorization": []string{fmt.Sprintf("Bearer busy-%d", i)}}
+		go func() {
+			_, _, err := h.svc.allowed(context.Background(), "c-1", header)
+			errs <- err
+		}()
+	}
+	for range maxParallelFetchesPerCaller {
+		<-arrived
+	}
+	if _, denied, err := h.svc.allowed(context.Background(), "c-1", http.Header{"Authorization": []string{"Bearer other"}}); denied != nil || err != nil {
+		t.Fatalf("allowed of another user: denied=%v err=%v", denied, err)
+	}
+	if got := <-arrived; got != "Bearer other" {
+		t.Errorf("Steve request = %q, want the request of the other user", got)
+	}
+	select {
+	case got := <-arrived:
+		t.Errorf("Steve got %q while the user had %d fetches open, want at most %d", got, maxParallelFetchesPerCaller, maxParallelFetchesPerCaller)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	for range tokens {
+		if err := <-errs; err != nil {
+			t.Errorf("allowed: %v", err)
+		}
+	}
+}
+
+// TestAllowedSetFetchGivesItsRateTokensBackWithoutASlot checks that a fetch
+// that does not get a slot gives back the tokens of the limit of the caller
+// and of the shared limit. Rates of 0.1 per second give a burst of 1, and the
+// next token is 10 s away.
+func TestAllowedSetFetchGivesItsRateTokensBackWithoutASlot(t *testing.T) {
+	t.Parallel()
+	h := newHarnessOpt(t, listUpstream(steveHandler("a"), namespaceListHandler), func(cfg *Config) {
+		cfg.FetchRate = 0.1
+		cfg.FetchRatePerCaller = 0.1
+	})
+	h.svc.fetchSlotWait = time.Millisecond
+	for range maxParallelFetches {
+		h.svc.fetchSlots.global <- struct{}{}
+	}
+	_, denied, err := h.svc.allowed(context.Background(), "c-1", callerHeader())
+	if err != nil || denied == nil || denied.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("allowed without a slot: denied=%v err=%v, want 429", denied, err)
+	}
+	for range maxParallelFetches {
+		<-h.svc.fetchSlots.global
+	}
+
+	set, denied, err := h.svc.allowed(context.Background(), "c-1", callerHeader())
+	if denied != nil || err != nil {
+		t.Fatalf("allowed with a free slot: denied=%v err=%v, want the set, because the first fetch gave its tokens back", denied, err)
+	}
+	if !slices.Equal(set.names, []string{"a"}) {
+		t.Errorf("names = %v, want [a]", set.names)
 	}
 }
 
@@ -631,9 +717,9 @@ func TestFetchAllowedResolvesCallerName(t *testing.T) {
 	h := newHarness(t, listUpstreamFull(steveHandler("a"), projectsHandler(),
 		selfSubjectReviewHandler("u-alice"), namespaceListHandler))
 
-	set, denied, err := h.svc.fetchAllowed(context.Background(), "c-1", callerToken, "")
+	set, denied, err := h.svc.allowed(context.Background(), "c-1", callerHeader())
 	if denied != nil || err != nil {
-		t.Fatalf("fetchAllowed: denied=%v err=%v", denied, err)
+		t.Fatalf("allowed: denied=%v err=%v", denied, err)
 	}
 	if set.user != "u-alice" {
 		t.Errorf("user = %q, want u-alice", set.user)
@@ -646,9 +732,9 @@ func TestFetchAllowedKeepsUserEmptyOnIdentityForbidden(t *testing.T) {
 		func(w http.ResponseWriter, r *http.Request) { http.Error(w, "forbidden", http.StatusForbidden) },
 		namespaceListHandler))
 
-	set, denied, err := h.svc.fetchAllowed(context.Background(), "c-1", callerToken, "")
+	set, denied, err := h.svc.allowed(context.Background(), "c-1", callerHeader())
 	if denied != nil || err != nil {
-		t.Fatalf("fetchAllowed: denied=%v err=%v", denied, err)
+		t.Fatalf("allowed: denied=%v err=%v", denied, err)
 	}
 	if set.user != "" {
 		t.Errorf("user = %q, want empty on a 403 identity answer", set.user)
@@ -664,9 +750,9 @@ func TestFetchAllowedKeepsUserEmptyOnIdentityNotFound(t *testing.T) {
 		func(w http.ResponseWriter, r *http.Request) { http.Error(w, "not found", http.StatusNotFound) },
 		namespaceListHandler))
 
-	set, denied, err := h.svc.fetchAllowed(context.Background(), "c-1", callerToken, "")
+	set, denied, err := h.svc.allowed(context.Background(), "c-1", callerHeader())
 	if denied != nil || err != nil {
-		t.Fatalf("fetchAllowed: denied=%v err=%v", denied, err)
+		t.Fatalf("allowed: denied=%v err=%v", denied, err)
 	}
 	if set.user != "" {
 		t.Errorf("user = %q, want empty on a 404 identity answer, as a cluster below 1.28 gives", set.user)
@@ -682,9 +768,9 @@ func TestFetchAllowedKeepsUserEmptyOnMalformedIdentityBody(t *testing.T) {
 		},
 		namespaceListHandler))
 
-	set, denied, err := h.svc.fetchAllowed(context.Background(), "c-1", callerToken, "")
+	set, denied, err := h.svc.allowed(context.Background(), "c-1", callerHeader())
 	if denied != nil || err != nil {
-		t.Fatalf("fetchAllowed: denied=%v err=%v", denied, err)
+		t.Fatalf("allowed: denied=%v err=%v", denied, err)
 	}
 	if set.user != "" {
 		t.Errorf("user = %q, want empty on a body that does not parse", set.user)
