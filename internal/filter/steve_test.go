@@ -530,8 +530,65 @@ func TestCallerLimitersStayBounded(t *testing.T) {
 			t.Errorf("the limiter of caller-%d is evicted, want the two newest kept", i)
 		}
 	}
-	if got := len(h.svc.callers.users); got != 2 {
-		t.Errorf("bound credentials = %d, want 2", got)
+	if got := len(h.svc.callers.users); got != 5 {
+		t.Errorf("bound credentials = %d, want 5, the binds have a bound of their own", got)
+	}
+}
+
+// TestFetchLimitOfAUserHoldsForMoreTokensThanTheCacheBound checks that the
+// tokens of one user share the limiter of that user also when they are more
+// than the bound of the cache. A rate of 0.1 per second gives a burst of 1,
+// which the first fetch of the first token takes.
+func TestFetchLimitOfAUserHoldsForMoreTokensThanTheCacheBound(t *testing.T) {
+	t.Parallel()
+	h := newHarnessOpt(t, clusterUpstream(steveHandler("a"), selfSubjectReviewHandler("u-shared")), func(cfg *Config) {
+		cfg.FetchRatePerCaller = 0.1
+		cfg.MaxCacheEntries = 2
+	})
+	var tokens []http.Header
+	for i := range 3 {
+		tokens = append(tokens, http.Header{"Authorization": []string{fmt.Sprintf("Bearer token-%d", i)}})
+	}
+	for _, header := range tokens {
+		h.clock.advance(time.Millisecond)
+		resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, header))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status of the first fetch = %d, want 200", resp.StatusCode)
+		}
+	}
+	for cluster := 2; cluster <= 4; cluster++ {
+		for i, header := range tokens {
+			h.clock.advance(time.Millisecond)
+			resp, _ := h.do(t, h.request(t, http.MethodGet, fmt.Sprintf("/k8s/clusters/c-%d/api/v1/namespaces", cluster), nil, header))
+			if resp.StatusCode != http.StatusTooManyRequests {
+				t.Errorf("status of token-%d in c-%d = %d, want 429 from the empty limiter of the user", i, cluster, resp.StatusCode)
+			}
+		}
+	}
+}
+
+// TestCallerLimitersEvictTheBindWithTheOldestUse checks that a bind that a
+// fetch used stays, and that the bind with the oldest use goes at the bound.
+func TestCallerLimitersEvictTheBindWithTheOldestUse(t *testing.T) {
+	t.Parallel()
+	clock := newClock()
+	c := newCallerLimiters(1, 2, 10, 2, clock.Now)
+	c.bind("a", "user-a")
+	clock.advance(time.Second)
+	c.bind("b", "user-b")
+	clock.advance(time.Second)
+	c.get("a")
+	clock.advance(time.Second)
+	c.bind("c", "user-c")
+
+	if _, ok := c.users["a"]; !ok {
+		t.Error("the bind of a is evicted, want it kept, because a fetch used it last")
+	}
+	if _, ok := c.users["b"]; ok {
+		t.Error("the bind of b is kept, want it evicted as the bind with the oldest use")
+	}
+	if _, ok := c.users["c"]; !ok {
+		t.Error("the bind of c is evicted, want it kept")
 	}
 }
 

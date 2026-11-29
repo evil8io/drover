@@ -38,6 +38,10 @@ const (
 	// that run at the same time. With maxSteveBody, it bounds the memory of
 	// the fetches.
 	maxParallelFetches = 8
+	// maxBoundCredentials is the bound of the binds of a credential to its
+	// user. One bind holds about 230 bytes, so the binds hold about 2.2 MiB
+	// at the bound.
+	maxBoundCredentials = 10000
 
 	defaultMaxCacheEntries    = 1000
 	defaultFetchRate          = 50
@@ -1055,11 +1059,14 @@ func (l *limiter) lastRefill() time.Time {
 // callerHash of the headers, has its own limiter until bind records its user.
 // From then on, the credential takes the limiter of that user, because a user
 // can make more tokens. The set has at most maxEntries limiters and at most
-// maxEntries bound credentials.
+// maxBinds bound credentials. The binds have a bound of their own, above the
+// count of the tokens that one user uses, because a credential that loses
+// its bind gets a limiter of its own with a full burst again.
 type callerLimiters struct {
 	rate       float64
 	burst      float64
 	maxEntries int
+	maxBinds   int
 	now        func() time.Time
 
 	mu       sync.Mutex
@@ -1067,17 +1074,19 @@ type callerLimiters struct {
 	users    map[string]boundUser
 }
 
-// boundUser is the user key of one credential, and the time of its bind.
+// boundUser is the user key of one credential, and the time of the last use
+// of that bind.
 type boundUser struct {
-	key   string
-	bound time.Time
+	key  string
+	used time.Time
 }
 
-func newCallerLimiters(rate, burst float64, maxEntries int, now func() time.Time) *callerLimiters {
+func newCallerLimiters(rate, burst float64, maxEntries, maxBinds int, now func() time.Time) *callerLimiters {
 	return &callerLimiters{
 		rate:       rate,
 		burst:      burst,
 		maxEntries: maxEntries,
+		maxBinds:   maxBinds,
 		now:        now,
 		limiters:   make(map[string]*limiter),
 		users:      make(map[string]boundUser),
@@ -1086,13 +1095,13 @@ func newCallerLimiters(rate, burst float64, maxEntries int, now func() time.Time
 
 // bind makes user the limiter key of the credential key. The limiter of the
 // credential becomes the limiter of the user when the user has none, so the
-// tokens that the first fetch took stay taken. At the bound, the oldest bind
-// goes first.
+// tokens that the first fetch took stay taken. At the bound, the bind with
+// the oldest use goes first.
 func (c *callerLimiters) bind(credential, user string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if bound, ok := c.users[credential]; ok && bound.key == user {
-		c.users[credential] = boundUser{key: user, bound: c.now()}
+		c.users[credential] = boundUser{key: user, used: c.now()}
 		return
 	}
 	if l, ok := c.limiters[credential]; ok {
@@ -1102,22 +1111,22 @@ func (c *callerLimiters) bind(credential, user string) {
 		delete(c.limiters, credential)
 	}
 	if _, ok := c.users[credential]; !ok {
-		for len(c.users) > 0 && len(c.users) >= c.maxEntries {
+		for len(c.users) > 0 && len(c.users) >= c.maxBinds {
 			c.evictOldestBind()
 		}
 	}
-	c.users[credential] = boundUser{key: user, bound: c.now()}
+	c.users[credential] = boundUser{key: user, used: c.now()}
 }
 
-// evictOldestBind deletes the bind with the oldest time. The caller holds mu,
+// evictOldestBind deletes the bind with the oldest use. The caller holds mu,
 // and the users map has at least one entry.
 func (c *callerLimiters) evictOldestBind() {
 	var oldestKey string
 	var oldest time.Time
 	first := true
 	for key, user := range c.users {
-		if first || user.bound.Before(oldest) {
-			oldestKey, oldest = key, user.bound
+		if first || user.used.Before(oldest) {
+			oldestKey, oldest = key, user.used
 			first = false
 		}
 	}
@@ -1125,14 +1134,15 @@ func (c *callerLimiters) evictOldestBind() {
 }
 
 // get returns the limiter of the credential key, or the limiter of its user
-// after a bind. A new key gets a full bucket. At the bound, the limiter with
-// the oldest refill goes first.
+// after a bind, and it marks that bind as used. A new key gets a full bucket.
+// At the bound, the limiter with the oldest refill goes first.
 func (c *callerLimiters) get(credential string) *limiter {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	key := credential
 	if user, ok := c.users[credential]; ok {
 		key = user.key
+		c.users[credential] = boundUser{key: user.key, used: c.now()}
 	}
 	if l, ok := c.limiters[key]; ok {
 		return l

@@ -321,7 +321,7 @@ func New(cfg Config) (*Service, error) {
 		watchBase: wrapUpstream(watchBase, meterProvider, tracerProvider),
 		cache:     newCache(ttl, maxCacheEntries, now),
 		limiter:   newLimiter(fetchRate, fetchBurst, now),
-		callers:   newCallerLimiters(fetchRatePerCaller, fetchBurstPerCaller, maxCacheEntries, now),
+		callers:   newCallerLimiters(fetchRatePerCaller, fetchBurstPerCaller, maxCacheEntries, maxBoundCredentials, now),
 		metrics:   m,
 		watches:   newWatchRegistry(maxWatches, maxWatchesPerCaller),
 		clusters:  newClusterSet(),
