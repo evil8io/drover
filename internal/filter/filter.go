@@ -56,8 +56,8 @@ type Config struct {
 	FetchRate float64
 	// FetchRatePerCaller is the fetches per second that the rate limit of one
 	// caller allows, for a fetch of an allowed set. A caller is a credential
-	// until a fetch resolves the user of that credential, and that user after
-	// it. Zero selects 5. The burst is twice the rate, and at least 1.
+	// until a fetch resolves the user of that credential. After that fetch,
+	// the caller is that user. Zero selects 5. The burst is twice the rate, and at least 1.
 	FetchRatePerCaller float64
 	// Fanout answers a cluster-wide list of a namespaced kind with one
 	// request per allowed namespace. It is off by default, because it makes
@@ -345,7 +345,7 @@ func New(cfg Config) (*Service, error) {
 		fetchSlotWait: fetchWaitCap,
 	}
 	// The namespace watches take their event slots from the pool of the
-	// merged watches, so one bound holds for the events of both.
+	// merged watches, so one bound applies to the events of both.
 	svc.watches.eventSlots = svc.eventSlots
 	svc.watches.maxEventSize = maxEventSize
 	svc.watches.eventWriteTimeout = writeTimeout

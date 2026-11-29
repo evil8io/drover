@@ -235,12 +235,12 @@ var errUpstreamClose = errors.New("the upstream sent a close frame")
 // The API server sends one event per text frame, as plain JSON, under every
 // subprotocol. A proxy can re-slice the newline-delimited stream, or send it
 // as base64 text. The filter therefore reads the payload of each message as a
-// stream of bytes, and decodes a base64 message on the way. The event filter
+// stream of bytes. It decodes a base64 message on the way. The event filter
 // of a chunked watch reads that stream, so a message does not have a size
-// limit, and an event of a namespace that the caller cannot see costs the
-// walk of the event filter only. The filter writes each event that passes as
-// a new message of its own, in the form of the message that has the end of
-// the event.
+// limit. An event of a namespace that the caller cannot see costs only the
+// walk of the event filter. The filter writes each event that passes as a new
+// message of its own. That message has the form of the upstream message that
+// has the end of the event.
 type frameFilter struct {
 	ctx      context.Context
 	src      *bufio.Reader
@@ -252,21 +252,22 @@ type frameFilter struct {
 	registry *watchRegistry
 	events   *namespaceEvents
 
-	// header is the header of the data frame that the filter reads, left
-	// is the count of its payload bytes that the filter did not read, and
-	// maskAt is the position of the next payload byte for the mask.
+	// header is the header of the data frame that the filter reads. left is
+	// the count of its payload bytes that the filter did not read. maskAt is
+	// the position of the next payload byte for the mask.
 	header frameHeader
 	left   uint64
 	maskAt uint64
 	// inMessage is true from the first frame of a message to the end of
-	// its last frame. decided is true once the form of the message is known.
+	// its last frame. decided is true once the filter knows the form of the
+	// message.
 	inMessage bool
 	decided   bool
 	form      messageForm
 	// pending is the base64 text of the message that the filter did not
 	// decode yet, at most 3 bytes between two reads.
 	pending []byte
-	// decoded is the count of the bytes that Read returned, and forms is the
+	// decoded is the count of the bytes that Read returned. forms has the
 	// form of each message by the offset of its first byte.
 	decoded int64
 	forms   []formAt
@@ -317,7 +318,7 @@ func (f *frameFilter) run() error {
 }
 
 // formAt returns the form of the message that has the byte at offset of the
-// decoded stream, and forgets the forms of the messages before it.
+// decoded stream. It forgets the forms of the messages before it.
 func (f *frameFilter) formAt(offset int64) messageForm {
 	i := len(f.forms) - 1
 	for i > 0 && f.forms[i].offset > offset {
@@ -346,7 +347,7 @@ func (f *frameFilter) upstreamEnded(err error) bool {
 // Read returns the next bytes of the payloads of the data messages of the
 // upstream, after the base64 decode of a base64 message. It passes a close,
 // a ping, or a pong frame to the caller at once, also while a message is
-// still incomplete, and it returns errUpstreamClose after a close frame.
+// still incomplete. It returns errUpstreamClose after a close frame.
 func (f *frameFilter) Read(p []byte) (int, error) {
 	for {
 		if f.left > 0 || len(f.pending) > 0 && f.messageEnded() {
@@ -397,9 +398,9 @@ func (f *frameFilter) messageEnded() bool {
 }
 
 // readPayload reads payload bytes of the current message into p. It decides
-// the form of the message at its first byte after white space: a message
-// that starts with { is plain JSON, and under the base64 subprotocol, every
-// other message is base64 text. A message that does not decode ends the
+// the form of the message at its first byte after white space. A message
+// that starts with { is plain JSON. Under the base64 subprotocol, every other
+// message is base64 text. A message that does not decode ends the
 // stream, because the position in the stream is then lost.
 func (f *frameFilter) readPayload(p []byte) (int, error) {
 	if !f.decided {
@@ -456,7 +457,7 @@ func (f *frameFilter) readByte() (byte, error) {
 	return one[0], nil
 }
 
-// readMasked reads len(p) payload bytes of the current frame, and removes
+// readMasked reads len(p) payload bytes of the current frame. It removes
 // their mask. A server sends no masked frame, so the mask is a tolerance
 // only.
 func (f *frameFilter) readMasked(p []byte) error {

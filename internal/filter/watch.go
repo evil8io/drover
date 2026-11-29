@@ -28,9 +28,8 @@ const (
 	tableKind = "Table"
 )
 
-// namespaceFilter reports whether the caller may see the namespace with the
-// name of an event, and with the values of the project label and the project
-// annotation of that namespace. The event filter asks with the name alone
+// namespaceFilter reports whether the caller may see the namespace of an
+// event. It gets the name and the two project values of that namespace. The event filter asks with the name alone
 // first, with empty project values.
 type namespaceFilter func(name, label, annotation string) bool
 
@@ -453,9 +452,9 @@ func filterWatchBody(ctx context.Context, upstream io.ReadCloser, allow namespac
 }
 
 // expireOversizedEvent ends the stream of relay after an ERROR event with the
-// Status 410 Expired, because the event filter cannot pass an event of a
-// namespace of the caller. The client then lists again, and the list has
-// that namespace. A client that watches again from its last resourceVersion
+// Status 410 Expired. The reason is that the event filter cannot pass an
+// event of a namespace of the caller. The client then lists again. The list
+// has that namespace. A client that watches again from its last resourceVersion
 // would get the same event again.
 func expireOversizedEvent(ctx context.Context, relay *watchRelay, registry *watchRegistry, logger *slog.Logger, cluster string, err error) {
 	_ = relay.emit(expiredEvent(serviceName + ": an event of the namespace watch is above the size limit"))
@@ -465,10 +464,11 @@ func expireOversizedEvent(ctx context.Context, relay *watchRelay, registry *watc
 }
 
 // writeEvent writes the blocks of one event that passes, and a newline, to
-// the stream of the client in one piece. A nil form writes the event as a
-// line of a chunked stream, and any other form as one message of that form.
-// An event with an event slot ends the stream when the client does not take
-// it within the event write timeout, so that the slot comes back.
+// the stream of the client in one piece. For a nil form, it writes the event
+// as a line of a chunked stream. For any other form, it writes the event as
+// one message of that form. For an event with an event slot, it ends the
+// stream when the client does not take the event within the event write
+// timeout. The slot thus comes back.
 func (r *watchRelay) writeEvent(registry *watchRegistry, slotted bool, form *messageForm, blocks [][]byte) error {
 	if slotted {
 		stall := time.AfterFunc(registry.eventWriteTimeout, func() { registry.end(r.writer) })

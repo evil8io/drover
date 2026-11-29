@@ -79,7 +79,7 @@ The Secret must exist before the first run. The command reads the ServiceAccount
 
 ## Logging
 
-The command writes JSON logs to stderr. For each step that succeeds, the command writes at least one line with a `step` field and an `outcome` field. When the run fails, the last line contains an `error` field. When the file `/sys/fs/cgroup/memory.max` contains a number and `GOMEMLIMIT` is not set, the command writes an `info` line with the field `limit_bytes` at the start. The field has the soft memory limit of the Go runtime, 90 percent of that number.
+The command writes JSON logs to stderr. For each step that succeeds, the command writes at least one line with a `step` field and an `outcome` field. When the run fails, the last line contains an `error` field. When the file `/sys/fs/cgroup/memory.max` contains a number and `GOMEMLIMIT` is not set, the command writes an `info` line with the field `limit_bytes` at the start. The field contains the soft memory limit of the Go runtime, 90 percent of that number.
 
 After a 409 on the patch, the `secret_patch` step has the outcome `conflict`, and the command deletes its own new token without the list and the prune of the other tokens. When the delete fails, the command logs a warning with the step `token_prune` and the outcome `failed`, and the run does not fail.
 

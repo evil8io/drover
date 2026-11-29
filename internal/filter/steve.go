@@ -33,7 +33,7 @@ const (
 	maxStevePage = 32 << 20
 	// maxSteveBody is the largest answer, or string or number of a page,
 	// that a fetch holds in memory. The API server limits the annotations of
-	// a namespace by their size in bytes, and JSON writes a control byte as
+	// a namespace by their size in bytes. The JSON text of a control byte has
 	// six bytes, so one annotation can be about 1.5 MiB of JSON.
 	maxSteveBody    = 2 << 20
 	maxAllowedNames = 20000
@@ -84,8 +84,7 @@ const (
 )
 
 // namespaceItem is the part of an item of a list page that the allowed set
-// needs: the id of a Steve item, the name, and the values of the project label
-// and of the project annotation.
+// needs: the id of a Steve item, the name, and the two project values.
 type namespaceItem struct {
 	id         string
 	name       string
@@ -93,12 +92,13 @@ type namespaceItem struct {
 	annotation string
 }
 
-// itemProject returns the project of a namespace of cluster: the part of its
-// project annotation after the cluster id, when its project label has that
-// same part. It returns the empty string in every other case. A project member
-// can change the project label of its namespace, so the label alone does not
-// decide the project. The label must still agree, because the project
-// selector of a privileged list or watch matches the label.
+// itemProject returns the project of a namespace of cluster. That project is
+// the part of its project annotation after the cluster id. The project label
+// must have the same part. In every other case, itemProject returns the empty
+// string. A project member can change the project label of its namespace, so
+// we do not decide the project by the label alone. The label must still
+// agree, because the API server selects the namespaces of the project
+// selector of a privileged list or watch by the label.
 func itemProject(cluster, label, annotation string) string {
 	project := annotatedProject(cluster, annotation)
 	if project == "" || label != project {
@@ -108,8 +108,8 @@ func itemProject(cluster, label, annotation string) string {
 }
 
 // annotatedProject returns the part of the project annotation after the
-// cluster id, or the empty string when the annotation is absent or has
-// another cluster id.
+// cluster id. It returns the empty string when the annotation is absent or
+// has another cluster id.
 func annotatedProject(cluster, annotation string) string {
 	project, ok := strings.CutPrefix(annotation, cluster+":")
 	if !ok {
@@ -118,8 +118,8 @@ func annotatedProject(cluster, annotation string) string {
 	return project
 }
 
-// errPageTooLarge and errTokenTooLarge mark a page of a list above
-// maxStevePage, and a string or a number of it above maxSteveBody.
+// errPageTooLarge marks a page of a list above maxStevePage.
+// errTokenTooLarge marks a string or a number of a page above maxSteveBody.
 // errTooManyNames marks an allowed set above maxAllowedNames.
 var (
 	errPageTooLarge  = fmt.Errorf("a page is larger than %d bytes", maxStevePage)
@@ -140,8 +140,8 @@ type boundedPage struct {
 }
 
 // newPageDecoder returns a decoder of one list page from body. The decoder
-// does not track the names of an object for duplicates, because that track
-// holds every label key of a namespace in memory.
+// does not track the names of an object for duplicates, because the decoder
+// then holds every label key of a namespace in memory.
 func newPageDecoder(body io.Reader) *jsontext.Decoder {
 	page := &boundedPage{body: body}
 	page.decoder = jsontext.NewDecoder(page, jsontext.AllowDuplicateNames(true))
@@ -171,10 +171,10 @@ func (p *boundedPage) Read(buf []byte) (int, error) {
 }
 
 // decodePage walks the JSON object of one list page. It calls item for each
-// element of the array under data, for Steve and the Rancher project API, or
-// under items, for the Kubernetes API, with the decoder at that element. It
-// returns the continue token of Steve, or the continue token in the metadata
-// of a Kubernetes list.
+// element of the list array, with the decoder at that element. The list array
+// is under data for Steve and the Rancher project API, and under items for
+// the Kubernetes API. decodePage returns the continue token of Steve, or the
+// continue token in the metadata of a Kubernetes list.
 func decodePage(decoder *jsontext.Decoder, item func(*jsontext.Decoder) error) (string, error) {
 	next := ""
 	err := walkObject(decoder, func(name []byte) (bool, error) {
@@ -259,9 +259,10 @@ const maxMemberName = 64
 
 // walkObject reads the JSON object at decoder, or a null value. It calls
 // member with the name of each member and with the decoder at its value.
-// member reports whether it read the value, and walkObject skips every other
-// value token by token. The name is valid until member returns. A name that
-// is longer than maxMemberName after unquoting comes as an empty name.
+// member reports whether it read the value. walkObject skips every other
+// value token by token. The name is valid until member returns. For a name
+// that is longer than maxMemberName after unquoting, member gets an empty
+// name.
 func walkObject(decoder *jsontext.Decoder, member func(name []byte) (bool, error)) error {
 	switch kind := decoder.PeekKind(); kind {
 	case 'n':
@@ -372,8 +373,8 @@ func wrongKind(decoder *jsontext.Decoder, kind jsontext.Kind, want string) error
 // empty when the lookup failed. denied marks the set of a ServiceAccount
 // caller whose rules name no namespace. The cache keeps it for one TTL, so a
 // caller that Kubernetes denies costs one review per TTL, not one per request.
-// fetched is the time of the fetch of the set. throttled is the limit that
-// answered 429, for the empty set that goes with that answer.
+// fetched is the time of the fetch of the set. throttled is the name of the
+// limit of a 429 answer, on the empty set of that answer.
 type allowedSet struct {
 	names      []string
 	projects   []string
@@ -387,14 +388,15 @@ type allowedSet struct {
 
 // allowedNamespace reports whether the caller may see the namespace: its name
 // is in the cached name set, or its project, as itemProject gives it, is
-// one of the cached project ids of the caller. A cache error or a denial
-// answers false. A 429 of the shared limit or of the fetch slots takes last,
-// the set of the last answer, so an open stream does not drop the events of
-// the caller while another caller empties those limits. It takes last only
-// while last is at most two cache TTLs old, and never on a 429 of the limit
-// of the caller, because the caller can keep its own limit empty and keep a
-// lost namespace that way. allowedNamespace keeps each new set in last, and
-// an empty set after a denial.
+// one of the cached project ids of the caller. It reports false after a
+// cache error or a denial. After a 429 of the shared limit or of the fetch
+// slots, it uses last, the set of the last answer. An open stream thus does
+// not drop the events of the caller while another caller empties those
+// limits. allowedNamespace uses last only while last is at most two cache
+// TTLs old. It never uses last on a 429 of the limit of the caller. The
+// caller can keep its own limit empty, and it can thus keep a lost namespace.
+// allowedNamespace keeps each new set in last. After a denial, it keeps an
+// empty set in last.
 func (s *Service) allowedNamespace(ctx context.Context, cluster string, header http.Header, last *lastSet, name, label, annotation string) bool {
 	set, denied, err := s.allowed(ctx, cluster, header)
 	switch {
@@ -424,9 +426,9 @@ func (s *Service) allowedNamespace(ctx context.Context, cluster string, header h
 }
 
 // allowed returns the cached allowed set of the caller. A non-nil response is
-// a Status with the 401 or 403 of Steve, of the project list, or of the rules
-// review, a 403 for a ServiceAccount caller whose rules name no namespace, or
-// the 429 answer of a fetch rate limit, for the caller.
+// a Status for the caller. It can have the 401 or 403 of Steve, of the project
+// list, or of the rules review. It can also be a 403 for a ServiceAccount
+// caller whose rules name no namespace, or the 429 answer of a fetch limit.
 func (s *Service) allowed(ctx context.Context, cluster string, header http.Header) (allowedSet, *http.Response, error) {
 	auth := header.Get("Authorization")
 	cookie := strings.Join(header.Values("Cookie"), "; ")
@@ -448,16 +450,16 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 		// The fetch runs to its end and fills the cache, also when the caller
 		// goes away. Otherwise a caller that cancels each request costs one
 		// fetch per request. The fetch keeps a deadline of the caller, for
-		// example the budget of the deciding re-read of a merged watch, so a
-		// fetch that Rancher does not answer frees its slots at that time.
+		// example the budget of the deciding re-read of a merged watch. When
+		// Rancher does not answer, the fetch thus frees its slots at that time.
 		deadline := time.Now().Add(steveTimeout)
 		if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
 			deadline = callerDeadline
 		}
 		fetchCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 		defer cancel()
-		// The user is known before the fetch takes a slot, so the tokens of one
-		// user share the slots of that user, also when their fetches fail.
+		// We read the user before the fetch takes a slot. The tokens of one user
+		// thus share the slots of that user, also when their fetches fail.
 		user := ""
 		if _, ok := serviceAccountSubject(auth); !ok {
 			if user = s.fetchCallerName(fetchCtx, cluster, auth, cookie); user != "" {
@@ -518,8 +520,8 @@ func (s *Service) waitFetch(ctx context.Context, l *limiter, limit string) (*htt
 
 // takeFetchSlot takes a slot of caller, and one of the slots of the fetches
 // of all callers that run at the same time. Each fetch can hold a string of
-// maxSteveBody bytes, so without the slots, a tenant with many tokens can
-// start enough fetches to exceed the memory of the service. Without the slots
+// maxSteveBody bytes. Without the slots, a tenant with many tokens can start
+// enough fetches to exceed the memory of the service. Without the slots
 // of a caller, one user can take every slot. It returns a 429 answer when it
 // does not get both slots inside fetchSlotWait. The caller gives the slots
 // back to fetchSlots.
@@ -636,11 +638,12 @@ func allowedProjects(names []string, projectOf map[string]string, visible []stri
 // all in names, which is sorted. It lists the namespaces under the project
 // label of the candidates with the service token, because the caller can have
 // a right on some namespaces of a visible project only. The project of a
-// listed namespace is the project of its annotation, because a project member
-// can set the label of its namespace to another project. mislabeled reports a
-// listed namespace whose annotation has another project than its label. A
-// page above a size limit gives no complete project, so the caller gets the
-// name selector in place of a failed fetch.
+// listed namespace is the project of its annotation. The reason is that a
+// project member can set the label of its namespace to another project.
+// mislabeled reports a listed namespace whose annotation has another project
+// than its label. For a page above a size limit, completeProjects returns no
+// complete project. The caller then gets the name selector, not a failed
+// fetch.
 func (s *Service) completeProjects(ctx context.Context, cluster string, names, candidates []string) (projects []string, mislabeled bool, err error) {
 	if len(candidates) == 0 {
 		return nil, false, nil
@@ -990,7 +993,7 @@ func (e cacheEntry) answer() (allowedSet, *http.Response, error) {
 	if e.status == http.StatusUnauthorized {
 		reason = reasonUnauthorized
 	}
-	return allowedSet{}, statusResponse(nil, e.status, reason, serviceName+": the allowed set fetch answered "+http.StatusText(e.status)), nil
+	return allowedSet{}, statusResponse(nil, e.status, reason, serviceName+": the allowed-set fetch got the answer "+http.StatusText(e.status)), nil
 }
 
 // fetchCall is one running fetch of a cache key. The fetch goroutine sets the
@@ -1022,9 +1025,9 @@ func newCache(ttl time.Duration, maxEntries int, now func() time.Time) *cache {
 }
 
 // do returns the cached answer for the key. Concurrent misses of one key do
-// one fetch. The fetch runs in a goroutine of its own, and the caller that
-// starts it waits for it as the other callers do, so a caller that goes away
-// does not end the fetch. The cache keeps a set, and a 401 or a 403 of the
+// one fetch. The fetch runs in a goroutine of its own. The caller that starts
+// it waits for it as the other callers do, so a caller that goes away does
+// not end the fetch. The cache keeps a set, and a 401 or a 403 of the
 // fetch, for one TTL. A denied caller then costs one fetch per TTL, not one
 // per request. An error and any other response are not cached.
 func (c *cache) do(ctx context.Context, key string, fetch func() (allowedSet, *http.Response, error)) (allowedSet, *http.Response, error) {
@@ -1053,7 +1056,7 @@ func (c *cache) do(ctx context.Context, key string, fetch func() (allowedSet, *h
 	}
 }
 
-// run does the fetch of call, and puts an answer that the cache keeps into
+// run does the fetch of call. It puts an answer that the cache keeps into
 // the entries.
 func (c *cache) run(key string, call *fetchCall, fetch func() (allowedSet, *http.Response, error)) {
 	set, resp, err := fetch()
@@ -1193,9 +1196,9 @@ func (l *limiter) lastRefill() time.Time {
 // callerHash of the headers, has its own limiter until bind records its user.
 // From then on, the credential takes the limiter of that user, because a user
 // can make more tokens. The set has at most maxEntries limiters and at most
-// maxBinds bound credentials. The binds have a bound of their own, above the
-// count of the tokens that one user uses, because a credential that loses
-// its bind gets a limiter of its own with a full burst again.
+// maxBinds bound credentials. We give the binds a bound of their own, above
+// the count of the tokens that one user uses. A credential that loses its
+// bind gets a limiter of its own with a full burst again.
 type callerLimiters struct {
 	rate       float64
 	burst      float64
@@ -1227,10 +1230,10 @@ func newCallerLimiters(rate, burst float64, maxEntries, maxBinds int, now func()
 	}
 }
 
-// bind makes user the limiter key of the credential key. The limiter of the
-// credential becomes the limiter of the user when the user has none, so the
-// tokens that the first fetch took stay taken. At the bound, the bind with
-// the oldest use goes first.
+// bind makes user the limiter key of the credential key. When the user has
+// no limiter, the limiter of the credential becomes the limiter of the user.
+// The tokens that the first fetch took thus stay taken. At the bound, bind
+// deletes the bind with the oldest use first.
 func (c *callerLimiters) bind(credential, user string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1252,8 +1255,8 @@ func (c *callerLimiters) bind(credential, user string) {
 	c.users[credential] = boundUser{key: user, used: c.now()}
 }
 
-// evictOldestBind deletes the bind with the oldest use. The caller holds mu,
-// and the users map has at least one entry.
+// evictOldestBind deletes the bind with the oldest use. The caller holds mu.
+// The users map has at least one entry.
 func (c *callerLimiters) evictOldestBind() {
 	var oldestKey string
 	var oldest time.Time
@@ -1279,7 +1282,7 @@ func (c *callerLimiters) key(credential string) string {
 }
 
 // get returns the limiter of the credential key, or the limiter of its user
-// after a bind, and it marks that bind as used. A new key gets a full bucket.
+// after a bind. It marks that bind as used. A new key gets a full bucket.
 // At the bound, the limiter with the oldest refill goes first.
 func (c *callerLimiters) get(credential string) *limiter {
 	c.mu.Lock()

@@ -172,9 +172,9 @@ func filterJSONAccept(accept string) string {
 // namespaceSelector picks the label selector for the privileged list.
 // A namespace of a project in set.projects is a namespace the caller may
 // list. The watch path applies that same rule per event. The project selector
-// is therefore equivalent to the name selector when set.extras is empty, and
-// when no namespace of another project has the label of a project in
-// set.projects. Unlike the name selector, it also stays the same across the
+// is therefore equivalent to the name selector when set.extras is empty. It
+// is also necessary that no namespace of another project has the label of a
+// project in set.projects. Unlike the name selector, it also stays the same across the
 // pages of one chunked list.
 func namespaceSelector(caller string, set allowedSet) string {
 	if len(set.projects) > 0 && len(set.extras) == 0 && !set.mislabeled {
@@ -242,10 +242,10 @@ func newNamespaceWatch(req *http.Request, cluster string, set allowedSet, last *
 }
 
 // lastSet is the last allowed set of one namespace watch. The event filter of
-// the stream keeps the set of each fetch in it, and the tracker of the stream
+// the stream keeps the set of each fetch in it. The tracker of the stream
 // keeps the set of each re-read in it. With the set of the event filter only,
-// a set from before a re-read can pass an event of a namespace that the
-// tracker deleted from the stream.
+// the event filter can use a set from before a re-read. It can then pass an
+// event of a namespace that the tracker deleted from the stream.
 type lastSet struct {
 	mu  sync.Mutex
 	set allowedSet
@@ -285,10 +285,10 @@ func transformsObject(accept string) bool {
 // fetch per cache TTL. It ends the stream when the re-read gets a 401, because
 // the credential of the caller is then not valid any more. With the empty
 // set instead, a watch without a selector stays open on the service token
-// until its upstream watch ends. It also ends the stream when the limit of
-// the caller answers 429 and the last set of the stream is older than two
-// cache TTLs. The caller can keep its own limit empty, and the stream then
-// keeps a lost namespace without a DELETED event.
+// until its upstream watch ends. It also ends the stream after a 429 of the
+// limit of the caller, when the last set of the stream is older than two
+// cache TTLs. The caller can keep its own limit empty. Without the end, the
+// stream then keeps a lost namespace without a DELETED event.
 func (s *Service) trackNamespaceWatch(ctx context.Context, w *namespaceWatch) {
 	done := s.watches.done(w.relay.writer)
 	ticker := time.NewTicker(s.cache.ttl)
@@ -338,9 +338,10 @@ func (s *Service) trackedSet(ctx context.Context, cluster string, header http.He
 }
 
 // trackedAnswer turns an answer of allowed into the allowed set for the ticker
-// of an open watch. A 401 or a 403 of the fetch gives the empty set, because
-// the caller then lost its last namespace or its credential. It reports false
-// on a 429 and on an error, and the ticker then tries again on its next tick.
+// of an open watch. For a 401 or a 403 of the fetch, it returns the empty
+// set, because the caller then lost its last namespace or its credential. It
+// reports false on a 429 and on an error. The ticker then tries again on its
+// next tick.
 func trackedAnswer(set allowedSet, denied *http.Response, err error) (allowedSet, bool) {
 	if denied == nil {
 		return set, err == nil
@@ -359,8 +360,8 @@ func sharedFetchLimited(ctx context.Context) bool {
 	return ctx.Value(sharedFetchFreeKey{}) == nil
 }
 
-// withoutSharedFetchLimit returns ctx for a re-read of an open watch, which
-// skips the shared fetch limit, as trackedSet describes.
+// withoutSharedFetchLimit returns a copy of ctx for a re-read of an open
+// watch. Such a re-read skips the shared fetch limit, as trackedSet describes.
 func withoutSharedFetchLimit(ctx context.Context) context.Context {
 	return context.WithValue(ctx, sharedFetchFreeKey{}, true)
 }

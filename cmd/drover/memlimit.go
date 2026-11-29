@@ -14,9 +14,9 @@ const cgroupMemoryMax = "/sys/fs/cgroup/memory.max"
 
 // setMemoryLimit gives the Go runtime a soft memory limit of 90 percent of
 // the memory limit of the container. The Go runtime does not read the limit
-// of the cgroup, so without a soft limit, the heap can grow until the kernel
-// kills the container. When GOMEMLIMIT is set, the Go runtime uses that value,
-// and setMemoryLimit does not change it.
+// of the cgroup. Without a soft limit, the heap can grow until the kernel
+// kills the container. When GOMEMLIMIT is set, the Go runtime uses that
+// value, and setMemoryLimit does not change it.
 func setMemoryLimit(logger *slog.Logger) {
 	limit, ok := softMemoryLimit(cgroupMemoryMax, os.Getenv)
 	if !ok {
@@ -41,9 +41,9 @@ func softMemoryLimit(path string, getenv func(string) string) (int64, bool) {
 }
 
 // readMemoryMax returns the number in the cgroup v2 file memory.max at path.
-// It reports false for the value max, which means no limit, for a file that
-// does not exist, for example under cgroup v1, and for a value that is not a
-// positive number.
+// It reports false for the value max, which means no limit. It also reports
+// false for a file that does not exist, for example under cgroup v1, and for
+// a value that is not a positive number.
 func readMemoryMax(path string) (int64, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {

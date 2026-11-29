@@ -90,8 +90,8 @@ func serviceAccountSubject(auth string) (string, bool) {
 // resourceNames of the rules that grant get on namespaces. A rule without
 // names grants get on every namespace and separates no tenant, and no rule
 // grants nothing. Both give a denied set, which the cache keeps for one TTL.
-// The denied set has the subject as its user too, so the tokens of one
-// ServiceAccount share one fetch limit also when the rules deny them. A
+// The denied set has the subject as its user too. The tokens of one
+// ServiceAccount thus share one fetch limit, also when the rules deny them. A
 // non-nil response is the 401 or 403 answer of the API server.
 func (s *Service) fetchRules(ctx context.Context, cluster, auth, subject string) (allowedSet, *http.Response, error) {
 	body, err := json.Marshal(map[string]any{

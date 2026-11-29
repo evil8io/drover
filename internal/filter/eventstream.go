@@ -12,14 +12,14 @@ const (
 	// watch.
 	eventScanBuffer = 4 << 10
 	// maxUndecidedEvent is the most bytes of the start of an event that the
-	// event filter of a namespace watch keeps before it knows that the event
-	// passes. The filter decides at the name of the namespace, or at the end
-	// of its metadata, so an event of a namespace that the caller cannot see
-	// costs at most these bytes, the read buffer, and no event slot.
+	// event filter of a namespace watch keeps before its decision. The filter
+	// decides at the name of the namespace or at the end of its metadata. An
+	// event of a namespace that the caller cannot see thus costs at most
+	// these bytes and the read buffer. It does not take an event slot.
 	maxUndecidedEvent = 32 << 10
-	// maxEventString is the longest key or value that the event filter reads
-	// as text: a key, the type, the kind, the name, and the project values.
-	// A longer string does not match.
+	// maxEventString is the longest string that the event filter reads as
+	// text: a key, the type, the kind, the name, or a project value. A longer
+	// string does not match.
 	maxEventString = 512
 )
 
@@ -107,8 +107,8 @@ func (s *eventScanner) expect(c byte) error {
 }
 
 // scanString consumes the JSON string at the scanner. It appends the text of
-// the string, with its quotes, to text, up to limit bytes, and it reports
-// whether the whole text fits.
+// the string, with its quotes, to text, up to limit bytes. It reports whether
+// the whole text fits.
 func (s *eventScanner) scanString(text []byte, limit int) ([]byte, bool, error) {
 	if err := s.expectString(); err != nil {
 		return nil, false, err
@@ -260,7 +260,7 @@ func (s *eventScanner) skipComposite() error {
 }
 
 // skipScalar consumes a number, true, false, or null. A JSON number has at
-// most a few hundred bytes in a watch event, and a longer scalar is not JSON.
+// most a few hundred bytes in a watch event. A longer scalar is not JSON.
 func (s *eventScanner) skipScalar() error {
 	var text []byte
 	for {
@@ -297,8 +297,8 @@ func isScalarByte(c byte) bool {
 }
 
 // walkObject reads the JSON object at the scanner. It calls member with the
-// key of each member, and member reads or skips the value. A key above
-// maxEventString bytes comes as the empty key.
+// key of each member. member reads or skips the value. walkObject gives the
+// empty key for a key above maxEventString bytes.
 func (s *eventScanner) walkObject(member func(key string) error) error {
 	if err := s.expect('{'); err != nil {
 		return err
@@ -375,15 +375,14 @@ func (s *eventScanner) arrayValue(element func() error) error {
 }
 
 // eventMetadata is what the event filter reads of the metadata of one
-// object: its name and the values of the project label and the project
-// annotation.
+// object: its name and its two project values.
 type eventMetadata struct {
 	name        string
 	nameTooLong bool
 	label       string
 	annotation  string
 	// nameAllowed is true once the name alone passes allow. done is true at
-	// the end of the metadata, and allowed is the decision of allow then.
+	// the end of the metadata. allowed is the decision of allow then.
 	nameAllowed bool
 	done        bool
 	allowed     bool
@@ -406,8 +405,8 @@ type eventState struct {
 
 // namespaceEvents reads the events of one namespace watch, and decides for
 // each event whether it passes allow. It keeps the bytes of an event only
-// while the event can pass. An event that passes and is above
-// maxUndecidedEvent holds an event slot, from takeSlot, until release. The
+// while the event can pass. For an event that passes and is above
+// maxUndecidedEvent, it holds an event slot from takeSlot until release. The
 // bytes of an event are at most limit.
 type namespaceEvents struct {
 	scan     *eventScanner
@@ -422,8 +421,8 @@ type namespaceEvents struct {
 
 // next reads the next event. It reports true with the bytes of an event that
 // passes. The caller writes the bytes, and then calls release. It returns
-// errLostEvent for an event that passes but whose start it did not keep, and
-// errEventTooLarge for an event that passes and is above limit.
+// errLostEvent for an event that passes but whose start it did not keep. It
+// returns errEventTooLarge for an event that passes and is above limit.
 func (e *namespaceEvents) next() ([][]byte, bool, error) {
 	e.scan.keep = nil
 	c, err := e.scan.peek()
@@ -549,8 +548,9 @@ func (e *namespaceEvents) readObject(key string) error {
 }
 
 // readMetadata reads the metadata object at the scanner into meta. It asks
-// allow about the name at once, so an event of an allowed name keeps its
-// bytes, and about the project values at the end of the metadata.
+// allow about the name at once, so the filter keeps the bytes of an event of
+// an allowed name. It asks about the project values at the end of the
+// metadata.
 func (e *namespaceEvents) readMetadata(meta *eventMetadata) error {
 	err := e.scan.objectValue(func(key string) error {
 		switch key {
@@ -648,9 +648,9 @@ func (e *namespaceEvents) likelyPasses() bool {
 // type ADDED, MODIFIED, or DELETED passes when allow accepts its object, or
 // each row of a table event. A table event with no row passes, because no
 // name reaches the caller. A BOOKMARK passes without a name too. An ERROR
-// event passes with a Status only, because the client needs the Status of
-// the upstream, for example the 410 that asks for a new list. An event of an
-// unknown type is dropped, because the filter cannot check what it contains.
+// event passes with a Status only. The client needs the Status of the
+// upstream, for example the 410 that asks for a new list. The filter drops
+// an event of an unknown type, because it cannot check what it contains.
 func (e *namespaceEvents) passes() bool {
 	c := &e.cur
 	switch c.typ {
