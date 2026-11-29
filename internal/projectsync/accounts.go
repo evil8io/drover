@@ -702,8 +702,8 @@ func (s *Syncer) ensureClusterBindings(ctx context.Context, token, cluster, name
 // ensureRoleBindings reconciles the role bindings of project name in the
 // namespace member. existing are the bindings with the role label in it. With
 // check, it reads the namespace before the first write, and it writes nothing
-// when sameNamespace is false.
-func (s *Syncer) ensureRoleBindings(ctx context.Context, token, cluster string, member namespace, name, uid string, existing []binding, check bool, run *counters) {
+// when sameNamespace is false. It returns false when it stopped at that check.
+func (s *Syncer) ensureRoleBindings(ctx context.Context, token, cluster string, member namespace, name, uid string, existing []binding, check bool, run *counters) bool {
 	nsName := member.Metadata.Name
 	collection := roleBindingsPath(cluster, nsName)
 	for _, role := range accountRoles {
@@ -714,12 +714,13 @@ func (s *Syncer) ensureRoleBindings(ctx context.Context, token, cluster string, 
 		}
 		if check {
 			if !s.sameNamespace(ctx, token, cluster, member, run) {
-				return
+				return false
 			}
 			check = false
 		}
 		s.reconcileBinding(ctx, token, cluster, collection, want, have, name, run)
 	}
+	return true
 }
 
 // sameNamespace reads the namespace of item again, and reports whether it
@@ -1162,9 +1163,15 @@ func (s *Syncer) applyAccounts(ctx context.Context, cluster string, watch *clust
 	}
 	// The list of the lister can be older than the namespace. A watch item
 	// is the newest state, and a later event of the namespace follows it.
+	// When the check stops the work, the role bindings do not follow key.
+	// The empty entry then equals no key, and it still blocks the settled
+	// shortcut.
 	check := item.origin == originProject
 	if uid != "" {
-		s.ensureRoleBindings(ctx, token, cluster, item.target, name, uid, existing, check, nil)
+		if !s.ensureRoleBindings(ctx, token, cluster, item.target, name, uid, existing, check, nil) {
+			seen[nsName] = ""
+			return
+		}
 	} else {
 		for _, b := range existing {
 			if !managedRoleBinding(b) || (waiting && b.Metadata.Labels[accountProjectKey] == name) {
@@ -1172,7 +1179,8 @@ func (s *Syncer) applyAccounts(ctx context.Context, cluster string, watch *clust
 			}
 			if check {
 				if !s.sameNamespace(ctx, token, cluster, item.target, nil) {
-					break
+					seen[nsName] = ""
+					return
 				}
 				check = false
 			}

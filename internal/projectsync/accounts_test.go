@@ -1091,6 +1091,103 @@ func TestWorkerWritesTheRoleBindingsOfANamespaceMovedBackToItsProject(t *testing
 	}
 }
 
+// workSteps runs one worker of acctCluster, and returns a function that puts
+// one item on its queue and waits until the queue is empty, and a function
+// that stops the worker.
+func workSteps(t *testing.T, syncer *Syncer) (func(patchItem), func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	watch := newClusterWatch(syncer.patchRate)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		syncer.patchWorker(ctx, acctCluster, watch)
+	}()
+	step := func(item patchItem) {
+		watch.patches.put(item)
+		waitForQueue(t, watch.patches)
+	}
+	return step, func() { cancel(); <-done }
+}
+
+// TestWorkerWritesTheBindingsOfAMoveBackAfterAnOlderListerItem checks a
+// namespace that is moved from p-alpha to p-beta and back. Between the two
+// moves, a lister item of p-alpha from a list before the first move arrives,
+// and the worker writes nothing for it.
+func TestWorkerWritesTheBindingsOfAMoveBackAfterAnOlderListerItem(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addNamespace(tenantNamespace("ns-a", "p-beta"))
+	for _, role := range accountRoles {
+		fake.addRoleBinding("ns-a", accountBinding("RoleBinding", roleBindingName(role), "ns-a",
+			role.clusterRole, acctCluster, "p-alpha", "uid-alpha", role))
+	}
+	syncer, _ := newAccountsSyncer(t, fake)
+	syncer.setAccounts(acctCluster, accountState{
+		projects:   []string{"p-acct"},
+		namespaces: map[string]string{"p-alpha": "uid-alpha", "p-beta": "uid-beta"},
+		settled:    map[string]string{"ns-a": settledKey("p-alpha", "uid-alpha", "uid-ns-a")},
+	})
+	syncer.setClusters(map[string]map[string]project{acctCluster: {
+		"p-alpha": {ID: acctCluster + ":p-alpha", ClusterID: acctCluster, Name: "p-alpha"},
+		"p-beta":  {ID: acctCluster + ":p-beta", ClusterID: acctCluster, Name: "p-beta"},
+	}})
+
+	step, stop := workSteps(t, syncer)
+	step(patchItem{target: tenantNamespace("ns-a", "p-beta"), origin: originWatch})
+	step(patchItem{target: tenantNamespace("ns-a", "p-alpha"), origin: originProject})
+	fake.mutateNamespace("ns-a", func(ns *namespace) {
+		ns.Metadata.Labels[projectLabel] = "p-alpha"
+		ns.Metadata.Annotations[projectAnnotation] = acctCluster + ":p-alpha"
+	})
+	step(patchItem{target: tenantNamespace("ns-a", "p-alpha"), origin: originWatch})
+	stop()
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for _, role := range accountRoles {
+		b := fake.roleBindings["ns-a"][roleBindingName(role)]
+		if len(b.Subjects) != 1 || b.Subjects[0].Namespace != accountNamespace(acctCluster, "p-alpha") {
+			t.Errorf("subjects of %s after the move back = %v, want the account namespace of p-alpha", roleBindingName(role), b.Subjects)
+		}
+	}
+}
+
+// TestWorkerDropsTheBindingsOfAMoveBackAfterAnOlderListerItem checks the
+// same order of events for a project without a trusted account namespace,
+// p-gamma. After the move back, the bindings of p-beta go.
+func TestWorkerDropsTheBindingsOfAMoveBackAfterAnOlderListerItem(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addNamespace(tenantNamespace("ns-a", "p-beta"))
+	syncer, _ := newAccountsSyncer(t, fake)
+	syncer.setAccounts(acctCluster, accountState{
+		projects:   []string{"p-acct"},
+		namespaces: map[string]string{"p-beta": "uid-beta"},
+		settled:    map[string]string{},
+	})
+	syncer.setClusters(map[string]map[string]project{acctCluster: {
+		"p-beta":  {ID: acctCluster + ":p-beta", ClusterID: acctCluster, Name: "p-beta"},
+		"p-gamma": {ID: acctCluster + ":p-gamma", ClusterID: acctCluster, Name: "p-gamma", reserved: true},
+	}})
+
+	step, stop := workSteps(t, syncer)
+	step(patchItem{target: tenantNamespace("ns-a", "p-beta"), origin: originWatch})
+	step(patchItem{target: tenantNamespace("ns-a", "p-gamma"), origin: originProject})
+	fake.mutateNamespace("ns-a", func(ns *namespace) {
+		ns.Metadata.Labels[projectLabel] = "p-gamma"
+		ns.Metadata.Annotations[projectAnnotation] = acctCluster + ":p-gamma"
+	})
+	step(patchItem{target: tenantNamespace("ns-a", "p-gamma"), origin: originWatch})
+	stop()
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if got := sortedKeys(fake.roleBindings["ns-a"]); len(got) != 0 {
+		t.Errorf("role bindings in ns-a after the move back = %v, want none", got)
+	}
+}
+
 // TestReconcileDeletesTheRoleBindingsOfAnotherProjectInAPendingProject checks
 // a namespace of p-beta, whose account namespace check fails in the run. The
 // namespace keeps the RoleBindings of p-beta, and loses those of p-alpha.
