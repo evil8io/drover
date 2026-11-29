@@ -374,22 +374,37 @@ func laterEventWatch(send <-chan struct{}, line string) http.HandlerFunc {
 	}
 }
 
+// secondTTL is a cache TTL of one second. The tracker of a watch then
+// re-reads once per second, so a test can send an event between two re-reads.
+func secondTTL(cfg *Config) { cfg.CacheTTL = time.Second }
+
 // TestWatchDropsAnEventOfANamespaceThatTheTrackerDeleted checks that the event
 // filter does not pass an event of a namespace after the tracker sent its
-// DELETED event, when a later fetch is throttled. The event filter then
-// decides on the set of the re-read of the tracker, not on the set of the
-// start of the stream. A rate of 0.001 per second gives a burst of 1, and
-// the next token is 1000 s away.
+// DELETED event, when the fetch of the event filter is throttled. The event
+// filter then decides on the set of the re-read of the tracker. The set of
+// the start of the stream is still inside the age limit of two cache TTLs,
+// and it has the namespace. A shared rate of 0.001 per second gives a burst
+// of 1, which the start of the stream takes. Steve answers 500 after the
+// re-read, so no later fetch fills the cache.
 func TestWatchDropsAnEventOfANamespaceThatTheTrackerDeleted(t *testing.T) {
 	t.Parallel()
 	send := make(chan struct{})
-	set := newNamespaceSet(steveNamespace{name: "a"}, steveNamespace{name: "x"})
-	h := newHarnessOpt(t, listUpstream(set.handler(), laterEventWatch(send, namespaceLine(watchModified, "x", ""))),
-		shortTTL, func(cfg *Config) { cfg.FetchRate = 0.001 })
+	var calls atomic.Int32
+	steve := func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			steveHandler("a", "x")(w, r)
+		case 2:
+			steveHandler("a")(w, r)
+		default:
+			errorStatus(w, r)
+		}
+	}
+	h := newHarnessOpt(t, listUpstream(steve, laterEventWatch(send, namespaceLine(watchModified, "x", ""))),
+		secondTTL, func(cfg *Config) { cfg.FetchRate = 0.001 })
 	reader := startWatch(t, h)
 
-	set.set(steveNamespace{name: "a"})
-	h.clock.advance(1000*time.Second + defaultCacheTTL)
+	h.clock.advance(h.svc.cache.ttl)
 	if got := nextEvent(t, reader); got != deletedLine("x") {
 		t.Fatalf("event = %q, want the DELETED event of x", got)
 	}
@@ -399,25 +414,30 @@ func TestWatchDropsAnEventOfANamespaceThatTheTrackerDeleted(t *testing.T) {
 }
 
 // TestWatchDropsAnEventAfterTheTrackerGetsA403 checks that the tracker clears
-// the last set of the stream on a 403 of the re-read, so a later throttled
-// fetch does not pass an event of a namespace of the set from before.
+// the last set of the stream on a 403 of the re-read, so a throttled fetch of
+// the event filter does not pass an event of a namespace of the set from
+// before. The set of the start of the stream is still inside the age limit of
+// two cache TTLs. Steve answers 500 after the 403, so no later fetch fills
+// the cache.
 func TestWatchDropsAnEventAfterTheTrackerGetsA403(t *testing.T) {
 	t.Parallel()
 	send := make(chan struct{})
-	var denied atomic.Bool
+	var calls atomic.Int32
 	steve := func(w http.ResponseWriter, r *http.Request) {
-		if denied.Load() {
+		switch calls.Add(1) {
+		case 1:
+			steveHandler("a")(w, r)
+		case 2:
 			http.Error(w, "forbidden", http.StatusForbidden)
-			return
+		default:
+			errorStatus(w, r)
 		}
-		steveHandler("a")(w, r)
 	}
 	h := newHarnessOpt(t, listUpstream(steve, laterEventWatch(send, namespaceLine(watchModified, "a", ""))),
-		shortTTL, func(cfg *Config) { cfg.FetchRate = 0.001 })
+		secondTTL, func(cfg *Config) { cfg.FetchRate = 0.001 })
 	reader := startWatch(t, h)
 
-	denied.Store(true)
-	h.clock.advance(1000*time.Second + defaultCacheTTL)
+	h.clock.advance(h.svc.cache.ttl)
 	if got := nextEvent(t, reader); got != deletedLine("a") {
 		t.Fatalf("event = %q, want the DELETED event of a", got)
 	}
@@ -1834,13 +1854,13 @@ func deletedToken(steve http.HandlerFunc) (answer http.HandlerFunc, deleteToken 
 	}, func() { deleted.Store(true) }
 }
 
-// TestWatchEndsWhenTheAllowedSetFetchAnswers401 checks that the ticker of a
-// namespace watch ends the stream, without an event, when the re-read gets
-// the 401 of a deleted token. The stream does not open a new upstream watch.
 // TestUpgradedWatchEndOnA401ClosesItsUpstreamAndFreesItsSlot checks the end
 // of a websocket stream after a 401 of the re-read: the client gets only the
 // close frame with status 1000, the service closes the upstream connection
-// while the client keeps its connection, and the watch slot is free.
+// while the client keeps its connection, and the watch slot is free. The
+// service closes the client connection closeFrameWait after the end, and that
+// close also ends the upstream connection. The test thus wants the end of the
+// upstream well before that time.
 func TestUpgradedWatchEndOnA401ClosesItsUpstreamAndFreesItsSlot(t *testing.T) {
 	t.Parallel()
 	upstreamDone := make(chan struct{})
@@ -1890,7 +1910,7 @@ func TestUpgradedWatchEndOnA401ClosesItsUpstreamAndFreesItsSlot(t *testing.T) {
 
 	select {
 	case <-upstreamDone:
-	case <-time.After(10 * time.Second):
+	case <-time.After(closeFrameWait / 2):
 		t.Fatalf("the upstream connection stayed open after the end, watch slots = %d", h.svc.watches.reservedCount())
 	}
 	if !waitFor(func() bool { return h.svc.watches.reservedCount() == 0 }) {
@@ -1902,6 +1922,9 @@ func TestUpgradedWatchEndOnA401ClosesItsUpstreamAndFreesItsSlot(t *testing.T) {
 	}
 }
 
+// TestWatchEndsWhenTheAllowedSetFetchAnswers401 checks that the ticker of a
+// namespace watch ends the stream, without an event, when the re-read gets
+// the 401 of a deleted token. The stream does not open a new upstream watch.
 func TestWatchEndsWhenTheAllowedSetFetchAnswers401(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
