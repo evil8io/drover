@@ -20,6 +20,7 @@ Rancher does not copy the labels and the annotations of a project to the namespa
 - **The display name as an annotation.** Set `--name-annotation` to an annotation key. project-sync then writes the display name of the project to that annotation, on each namespace of the project.
 - **The display name as a label.** Set `--name-label` to a label key. project-sync then writes the display name to that label. Fewer characters are permitted in a label value than in a display name, so project-sync replaces each character outside `[A-Za-z0-9._-]` with `-`. It also cuts the value to 63 characters. When the display name does not contain a letter or a digit, project-sync does not write the label.
 - **Refused keys.** project-sync refuses a key under `cattle.io`, `kubernetes.io`, `k8s.io`, or `managed.drover.evil8.io`.
+- **Size limit.** project-sync does not copy a display name or an annotation value larger than 4096 bytes. It removes such a value from a namespace when it wrote the key there.
 
 project-sync also writes the number of namespaces of each project to the annotation `managed.drover.evil8.io/namespace-count` on the Project object. A policy in the drover chart depends on this annotation. With that policy, Kyverno denies the delete of a project that still has namespaces. When your deployment tool reports this annotation as drift, configure the tool to ignore the key.
 

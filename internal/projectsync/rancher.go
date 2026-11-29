@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -24,6 +25,12 @@ const (
 	maxBody        = 32 << 20
 	pageSize       = 500
 	maxRecordValue = 4096
+
+	// maxValue is the byte limit of a value that the service keeps from a
+	// project or a namespace: a display name, a creator, and an annotation
+	// value. A tenant can write up to the annotation limit of the API server,
+	// and the service keeps one copy per project and per namespace in memory.
+	maxValue = 4096
 
 	// maxItem is the byte limit of one item of a list. etcd stores an object
 	// of at most 1.5 MiB by default, and the JSON form of an object can be
@@ -77,6 +84,10 @@ type namespace struct {
 		Labels            map[string]string `json:"labels"`
 		Annotations       map[string]string `json:"annotations"`
 	} `json:"metadata"`
+
+	// oversized are the annotation keys whose value pruneNamespace dropped,
+	// because the value is larger than maxValue.
+	oversized []string
 }
 
 // listMeta is the part of the metadata of a Kubernetes list that the service
@@ -102,12 +113,21 @@ func (s *Syncer) pruneNamespace(item namespace) namespace {
 			delete(out.Metadata.Annotations, key)
 		}
 	}
+	// The service never writes a value above maxValue, so such a value counts
+	// as absent. The sync still removes it at a key that the service owns.
+	for _, key := range s.readAnnotations {
+		if value, ok := out.Metadata.Annotations[key]; ok && len(value) > maxValue {
+			delete(out.Metadata.Annotations, key)
+			out.oversized = append(out.oversized, key)
+		}
+	}
 	return out
 }
 
 // pruneProject returns item with only the labels and the annotations that the
 // sync copies. It also puts the trust annotation, the status annotation, and
-// the namespace count annotation into their own fields.
+// the namespace count annotation into their own fields. A display name, a
+// creator, or an annotation value above maxValue counts as absent.
 func (s *Syncer) pruneProject(item project) project {
 	item.reserved = item.Labels[systemProjectLabel] == "true" || item.Labels[defaultProjectLabel] == "true"
 	item.marked = item.Labels[accountProjectLabel] == "true"
@@ -116,8 +136,15 @@ func (s *Syncer) pruneProject(item project) project {
 		item.trust = newTrustValue(item.Annotations[rules.annotation])
 		item.trustStatus = pruneTrustStatus(item.Annotations[rules.statusAnnotation])
 	}
+	if len(item.Name) > maxValue {
+		item.Name = ""
+	}
+	if len(item.CreatorID) > maxValue {
+		item.CreatorID = ""
+	}
 	item.Labels = pick(item.Labels, s.labels)
 	item.Annotations = pick(item.Annotations, s.annotations)
+	maps.DeleteFunc(item.Annotations, func(_, value string) bool { return len(value) > maxValue })
 	return item
 }
 

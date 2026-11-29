@@ -741,8 +741,8 @@ func desired(source project, target namespace, labels, annotations []string, nam
 	change := patch{
 		labels:            changes(wantLabels, target.Metadata.Labels),
 		annotations:       changes(wantAnnotations, target.Metadata.Annotations),
-		removeLabels:      removals(wantLabels, target.Metadata.Labels, managedKeys(target, managedLabelsKey, labels, nameLabel)),
-		removeAnnotations: removals(wantAnnotations, target.Metadata.Annotations, managedKeys(target, managedAnnotationsKey, annotations, nameAnnotation)),
+		removeLabels:      removals(wantLabels, target.Metadata.Labels, nil, managedKeys(target, managedLabelsKey, labels, nameLabel)),
+		removeAnnotations: removals(wantAnnotations, target.Metadata.Annotations, target.oversized, managedKeys(target, managedAnnotationsKey, annotations, nameAnnotation)),
 	}
 	change.trackOwned(target, managedLabelsKey, wantLabels)
 	change.trackOwned(target, managedAnnotationsKey, wantAnnotations)
@@ -785,15 +785,15 @@ func changes(want, target map[string]string) map[string]string {
 }
 
 // removals returns every key that owned names, that want does not have, and
-// that target still has. The service removes only a key that it wrote itself,
-// so a key of the tenant stays.
-func removals(want, target map[string]string, owned []string) []string {
+// that target or oversized still has. The service removes only a key that it
+// wrote itself, so a key of the tenant stays.
+func removals(want, target map[string]string, oversized, owned []string) []string {
 	var out []string
 	for _, key := range owned {
 		if _, ok := want[key]; ok {
 			continue
 		}
-		if _, ok := target[key]; !ok {
+		if _, ok := target[key]; !ok && !slices.Contains(oversized, key) {
 			continue
 		}
 		out = append(out, key)
