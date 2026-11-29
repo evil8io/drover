@@ -28,8 +28,8 @@ const (
 
 	// maxValue is the byte limit of a value that the service keeps from a
 	// project or a namespace: a display name, a creator, and an annotation
-	// value. A tenant can write up to the annotation limit of the API server,
-	// and the service keeps one copy per project and per namespace in memory.
+	// value. A tenant can write up to the annotation limit of the API server.
+	// The service keeps one copy per project and per namespace in memory.
 	maxValue = 4096
 
 	// maxItem is the byte limit of one item of a list. etcd stores an object

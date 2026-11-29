@@ -235,8 +235,8 @@ func (w *openbaoWriter) setCredentials(cluster, policy string, err error) {
 }
 
 // credentialsOf returns the outcome of the last check of the role and the
-// policy of a project role, by the name of the policy, and errNotChecked
-// without a check.
+// policy of a project role, by the name of the policy. It returns errNotChecked
+// when no check ran.
 func (w *openbaoWriter) credentialsOf(cluster, policy string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -494,7 +494,7 @@ func (s *Syncer) keepPolicy(ctx context.Context, cluster, project string, role a
 // returns errOpenBaoConflict for it, and the error of a failed request. It
 // logs every failure but a request under a missing mount, which each caller
 // logs. A 404 answer to a read means that OpenBao does not have the object,
-// or the mount, and the write then gets the answer for a missing mount.
+// or the mount. The write then returns the answer for a missing mount.
 func (s *Syncer) keepObject(ctx context.Context, cluster, kind, name, key string, exists bool, read func() (bool, bool, error), write func() error) error {
 	w := s.openbao
 	action := "create"

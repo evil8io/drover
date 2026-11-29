@@ -1181,8 +1181,8 @@ func (s *Syncer) applyAccounts(ctx context.Context, cluster string, watch *clust
 		}
 	}
 	// The run settles a namespace from its list. After the worker handled the
-	// namespace, the role bindings follow that work, also when the list of
-	// the run is older and has the current key.
+	// namespace, the role bindings are the result of that work, also when the
+	// list of the run is older and has the current key.
 	if _, handled := seen.get(nsName); !handled && state.settled[nsName] == key {
 		s.remember(seen, nsName, key)
 		return
@@ -1207,9 +1207,9 @@ func (s *Syncer) applyAccounts(ctx context.Context, cluster string, watch *clust
 	}
 	// The list of the lister can be older than the namespace. A watch item
 	// is the newest state, and a later event of the namespace follows it.
-	// When the check stops the work, the role bindings do not follow key.
-	// The empty entry then equals no key, and it still blocks the settled
-	// shortcut.
+	// When the check stops the work, the role bindings are not the result of
+	// key. The empty entry is equal to no key. It still prevents the settled
+	// shortcut, because the entry exists.
 	check := item.origin == originProject
 	if uid != "" {
 		if !s.ensureRoleBindings(ctx, token, cluster, item.target, name, uid, existing, check, nil) {

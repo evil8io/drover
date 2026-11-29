@@ -333,7 +333,7 @@ func (s *Syncer) keepLogin(ctx context.Context, run *trustRun, cluster, project 
 	// A token of the login role gets the ACL policy of the project role by
 	// its name. After a failed check, the role of an earlier write stays, as
 	// after a failed write of the login role. After a conflict, the role of
-	// an earlier write is not wanted, and the delete checks its policy.
+	// an earlier write is not wanted. The delete checks its policy.
 	role, _ := accountRoleOf(statement.role)
 	if err := s.openbao.credentialsOf(cluster, s.openbao.policyName(cluster, project, role)); err != nil {
 		if !errors.Is(err, errOpenBaoConflict) {
@@ -667,7 +667,7 @@ func (s *Syncer) dropStaleLogins(ctx context.Context, run *trustRun, names []str
 // hasOwnPolicy reads the login role key, and reports whether its first token
 // policy is a policy of the service for the project ref, by its name and by
 // its text. It returns false for
-// a role that is gone, and forgets the last write of that role, so that the
+// a role that is deleted. It forgets the last write of that role, so that the
 // service writes the role again for a statement that comes back.
 func (s *Syncer) hasOwnPolicy(ctx context.Context, key loginKey, ref projectRef) (bool, error) {
 	var answer struct {
@@ -696,7 +696,7 @@ func (s *Syncer) hasOwnPolicy(ctx context.Context, key loginKey, ref projectRef)
 	own := index >= 0
 	if own {
 		// Another writer can own a policy with a name of the service. A
-		// policy that is gone counts, because the service deletes the policy
+		// policy that OpenBao does not have is also accepted, because the service deletes the policy
 		// of a deleted project before its login roles.
 		if own, err = s.hasOwnText(ctx, ref, accountRoles[index]); err != nil {
 			return false, err
