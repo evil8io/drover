@@ -279,7 +279,7 @@ The service always answers `GET /healthz` with status 200 and body `ok`. It answ
 
 ## Logging
 
-The service writes JSON logs to stderr. It writes one line per intercepted request.
+The service writes JSON logs to stderr. It writes one line per intercepted request. When the file `/sys/fs/cgroup/memory.max` contains a number and `GOMEMLIMIT` is not set, the service writes an `info` line with the field `limit_bytes` at the start. The field has the soft memory limit of the Go runtime, 90 percent of that number.
 
 A log line for a namespace list and a log line for a collection have the fields `cluster`, `outcome`, `status`, `count`, `watch`, and `duration_ms`. The value of `outcome` is `native`, `filtered`, `passthrough`, `denied`, `fanout`, `empty`, `capped`, or `error`. The field `count` is present only for the outcome `filtered`, `fanout`, `empty`, or `capped`. For a watch, the service writes the outcome `empty` when it starts a merged stream without an upstream watch. The request metrics have the same `outcome` attribute. A log line for a collection also has the field `resource`, with the kind of the requested collection.
 

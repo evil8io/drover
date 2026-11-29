@@ -15,6 +15,7 @@ Write a rule in the imperative. Give the reason for the rule. Delete a line when
 - The image entrypoint is the binary. The subcommand and the flags are passed to the binary as arguments from the chart.
 - The api-filter and `project-sync` authenticate as two Rancher service users. Each of the two components authenticates through its own token file. The api-filter is on the request path of every tenant. It needs only the namespace list. With `--service-accounts`, `project-sync` writes namespaces and bindings. Keep the two users separate, so that the api-filter never uses the rights of `project-sync` for a tenant request.
 - `rotate-token` runs once per service user. Only `rotate-token` writes each token Secret. The other components read the token file each time that they use the token, so a rotation does not need a restart. Keep that division of work.
+- Each subcommand gives the Go runtime a soft memory limit of 90 percent of the number in the cgroup v2 file `/sys/fs/cgroup/memory.max` (`cmd/drover/memlimit.go`). The Go runtime does not read the limit of the container, so without the soft limit the heap can grow until the kernel kills the container. When `GOMEMLIMIT` is set, the Go runtime uses that value, and the subcommand does not change it.
 - The tests in this repository are unit tests only. The integration tests run in the private repository from which the chart is deployed. A change that a unit test cannot cover needs a live check with a real client. Name the client in the pull request.
 
 ## Components
