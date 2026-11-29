@@ -387,8 +387,9 @@ func (s *Syncer) keepOpenBaoCluster(ctx context.Context, token, cluster string, 
 				}
 			}
 			// The service policy would grant the credentials of the role of
-			// another writer.
-			if policies != nil && !errors.Is(roleErr, errOpenBaoConflict) {
+			// another writer. Without the role list, the run does not check
+			// the role.
+			if listed && policies != nil && !errors.Is(roleErr, errOpenBaoConflict) {
 				if policyErr = s.keepPolicy(ctx, cluster, project, role, policies[policy]); policyErr != nil {
 					errs++
 					if missingMount(policyErr) {

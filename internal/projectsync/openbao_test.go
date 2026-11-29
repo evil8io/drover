@@ -1199,6 +1199,24 @@ func TestReconcileKeepsAPolicyOfAnotherWriterWithTheNameOfADeletedProject(t *tes
 	}
 }
 
+// TestReconcileWritesNoPolicyWithoutTheRoleList checks a run whose role list
+// fails. The role grafana-read-only has another writer, and the service
+// cannot check it, so it does not write the policy of that role.
+func TestReconcileWritesNoPolicyWithoutTheRoleList(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("grafana", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	operatorObjects(setup.bao)
+	setup.bao.fail("kubernetes/c-1/roles", http.StatusInternalServerError)
+
+	setup.syncer.reconcile(context.Background())
+
+	if text, ok := setup.bao.policy(policyNameOf("grafana", "read-only")); ok {
+		t.Errorf("the service wrote the policy for the role of the other writer: %q", text)
+	}
+}
+
 // TestDeletePolicyForgetsThePolicy checks a policy that the service deletes
 // in a run that does not keep the OpenBao objects of its cluster. Another
 // writer can take the name next.
