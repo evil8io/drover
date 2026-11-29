@@ -550,6 +550,14 @@ func (s *Syncer) dropGoneCredentials(ctx context.Context, token, cluster string,
 				continue
 			}
 		}
+		own, err := s.isOwnRole(ctx, cluster, name, project, role)
+		if err != nil {
+			errs++
+			continue
+		}
+		if !own {
+			continue
+		}
 		if err := w.call(ctx, http.MethodDelete, w.mount(cluster)+"/roles/"+name, nil, nil, nil); err != nil {
 			errs++
 			s.openbaoObjectFailure(ctx, cluster, "role", "delete", name, err)
@@ -654,6 +662,26 @@ func (s *Syncer) isOwnPolicy(ctx context.Context, cluster, name, project string,
 	}
 	if !s.openbao.ownPolicy(text, cluster, project, role) {
 		s.logger.DebugContext(ctx, "the OpenBao policy has another text, so the service keeps it", "cluster", cluster, "name", name)
+		return false, nil
+	}
+	return true, nil
+}
+
+// isOwnRole reads the role name of the mount of cluster, and reports whether
+// ownRole accepts it for project and role. A name alone does not prove the
+// writer. A role that OpenBao does not have is not own. isOwnRole logs a
+// failed read.
+func (s *Syncer) isOwnRole(ctx context.Context, cluster, name, project string, role accountRole) (bool, error) {
+	have, err := s.openbao.readRole(ctx, cluster, name)
+	if hasOpenBaoStatus(err, http.StatusNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		s.openbaoObjectFailure(ctx, cluster, "role", "read", name, err)
+		return false, err
+	}
+	if !ownRole(have, cluster, project, role) {
+		s.logger.DebugContext(ctx, "the OpenBao role has another text, so the service keeps it", "cluster", cluster, "name", name)
 		return false, nil
 	}
 	return true, nil

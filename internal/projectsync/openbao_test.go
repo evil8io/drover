@@ -1217,6 +1217,39 @@ func TestReconcileWritesNoPolicyWithoutTheRoleList(t *testing.T) {
 	}
 }
 
+// TestReconcileKeepsARoleOfAnotherWriterOfAGoneProject checks a role and a
+// policy of another writer whose names have the form of the service, for the
+// project grafana that Rancher does not have.
+func TestReconcileKeepsARoleOfAnotherWriterOfAGoneProject(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", nil)
+	setup := newOpenBaoSetup(t, fake)
+	setup.bao.addMount("kubernetes/c-1")
+	setup.bao.setRole(acctCluster, "grafana-read-only", map[string]any{
+		"service_account_name": "grafana", "allowed_kubernetes_namespaces": []any{"monitoring"},
+	})
+	setup.bao.setPolicy(policyNameOf("grafana", "read-only"), "path \"kubernetes/c-1/creds/grafana-read-only\" {\n  capabilities = [\"update\", \"read\"]\n}\n")
+	// A role of the service of the gone project p-gone, without a policy.
+	setup.bao.setRole(acctCluster, "p-gone-read-only", wantRoleData("p-gone", "read-only"))
+
+	setup.syncer.reconcile(context.Background())
+
+	if _, ok := setup.bao.role(acctCluster, "grafana-read-only"); !ok {
+		t.Error("the service deleted the role of the other writer")
+	}
+	if _, ok := setup.bao.policy(policyNameOf("grafana", "read-only")); !ok {
+		t.Error("the service deleted the policy of the other writer")
+	}
+	if _, ok := setup.bao.role(acctCluster, "p-gone-read-only"); ok {
+		t.Error("the role of the service of the gone project stays")
+	}
+	line := `level=DEBUG msg="the OpenBao role has another text, so the service keeps it" cluster=c-1 name=grafana-read-only`
+	if !strings.Contains(setup.logs.String(), line) {
+		t.Errorf("no line %s:\n%s", line, setup.logs.String())
+	}
+}
+
 // TestDeletePolicyForgetsThePolicy checks a policy that the service deletes
 // in a run that does not keep the OpenBao objects of its cluster. Another
 // writer can take the name next.
