@@ -307,11 +307,12 @@ func TestListProjectWritesNoLoginRoleAfterAFailedPolicyWrite(t *testing.T) {
 	}
 }
 
-// TestReconcileDeletesTheLoginRoleOfAPolicyOfAnotherWriter checks a policy of
-// the service that has the text of another writer after a restart. The
-// service keeps that text, and it deletes the login role that names the
-// policy.
-func TestReconcileDeletesTheLoginRoleOfAPolicyOfAnotherWriter(t *testing.T) {
+// TestReconcileLeavesALoginRoleWhosePolicyHasTheTextOfAnotherWriter checks a
+// policy of the service that has the text of another writer after a restart.
+// The service keeps that text, writes the reason WriteFailed, and neither
+// writes nor deletes the login role that names the policy, because a login
+// role of that writer can name the same policy.
+func TestReconcileLeavesALoginRoleWhosePolicyHasTheTextOfAnotherWriter(t *testing.T) {
 	t.Parallel()
 	fake := newAccountsFake(t)
 	fake.addProject("p-alpha", trusted(oneStatement))
@@ -327,14 +328,22 @@ func TestReconcileDeletesTheLoginRoleOfAPolicyOfAnotherWriter(t *testing.T) {
 	w.mu.Lock()
 	w.verified = make(map[string]map[string]time.Time)
 	w.credentials = make(map[string]map[string]error)
+	w.logins = nil
 	w.mu.Unlock()
+	setup.bao.reset()
 	setup.syncer.reconcile(context.Background())
 
 	if got, _ := setup.bao.policy(policyNameOf("p-alpha", "project-member")); got != foreign {
 		t.Errorf("policy = %q, want the text of the other writer", got)
 	}
-	if _, ok := setup.bao.login(githubMount, "c-1_p-alpha_deploy"); ok {
-		t.Error("the login role with the policy of the other writer stays")
+	for _, req := range setup.bao.loginRequests() {
+		if req.method != http.MethodGet {
+			t.Errorf("%s %s, want no write of a login role", req.method, req.path)
+		}
+	}
+	status, _ := fake.projectAnnotation("p-alpha", trustStatusKey)
+	if want := `{"name":"deploy","ready":false,"reason":"WriteFailed"`; !strings.Contains(status, want) {
+		t.Errorf("status = %s, want %s", status, want)
 	}
 }
 
@@ -497,6 +506,27 @@ func TestReconcileKeepsALoginRoleOfAnotherWriterWithTheNameOfAProject(t *testing
 	line := `level=DEBUG msg="the login role has no policy of the service, so the service keeps it" mount=auth/jwt/github name=c-1_infra_deploy`
 	if !strings.Contains(setup.logs.String(), line) {
 		t.Errorf("no line %s:\n%s", line, setup.logs.String())
+	}
+}
+
+// TestReconcileKeepsALoginRoleWithAPolicyOfAnotherWriter checks a login role
+// of another writer whose first policy has the name of a policy of the
+// service, and the text of the other writer.
+func TestReconcileKeepsALoginRoleWithAPolicyOfAnotherWriter(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("grafana", nil)
+	setup := newTrustSetup(t, fake)
+	operatorObjects(setup.bao)
+	setup.bao.setLogin(githubMount, "c-1_grafana_dashboards", map[string]any{
+		"role_type":      "jwt",
+		"token_policies": []any{policyNameOf("grafana", "project-member")},
+	})
+
+	setup.syncer.reconcile(context.Background())
+
+	if _, ok := setup.bao.login(githubMount, "c-1_grafana_dashboards"); !ok {
+		t.Error("the service deleted the login role of the other writer")
 	}
 }
 

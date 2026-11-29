@@ -332,9 +332,8 @@ func (s *Syncer) keepLogin(ctx context.Context, run *trustRun, cluster, project 
 	}
 	// A token of the login role gets the ACL policy of the project role by
 	// its name. After a failed check, the role of an earlier write stays, as
-	// after a failed write of the login role. After a conflict, the policy
-	// can have the text of another writer, so the role of an earlier write
-	// goes.
+	// after a failed write of the login role. After a conflict, the role of
+	// an earlier write is not wanted, and the delete checks its policy.
 	role, _ := accountRoleOf(statement.role)
 	if err := s.openbao.credentialsOf(cluster, s.openbao.policyName(cluster, project, role)); err != nil {
 		if !errors.Is(err, errOpenBaoConflict) {
@@ -666,7 +665,8 @@ func (s *Syncer) dropStaleLogins(ctx context.Context, run *trustRun, names []str
 }
 
 // hasOwnPolicy reads the login role key, and reports whether its first token
-// policy is a policy of the service for the project ref. It returns false for
+// policy is a policy of the service for the project ref, by its name and by
+// its text. It returns false for
 // a role that is gone, and forgets the last write of that role, so that the
 // service writes the role again for a statement that comes back.
 func (s *Syncer) hasOwnPolicy(ctx context.Context, key loginKey, ref projectRef) (bool, error) {
@@ -687,14 +687,46 @@ func (s *Syncer) hasOwnPolicy(ctx context.Context, key loginKey, ref projectRef)
 		s.logFailure(ctx, slog.LevelError, "the OpenBao login role read failed", err, "mount", key.mount, "name", key.name)
 		return false, err
 	}
-	if policies := answer.Data.TokenPolicies; len(policies) > 0 && slices.ContainsFunc(accountRoles, func(role accountRole) bool {
-		return policies[0] == s.openbao.policyName(ref.cluster, ref.name, role)
-	}) {
-		return true, nil
+	index := -1
+	if policies := answer.Data.TokenPolicies; len(policies) > 0 {
+		index = slices.IndexFunc(accountRoles, func(role accountRole) bool {
+			return policies[0] == s.openbao.policyName(ref.cluster, ref.name, role)
+		})
 	}
-	s.logger.DebugContext(ctx, "the login role has no policy of the service, so the service keeps it",
-		"mount", key.mount, "name", key.name)
-	return false, nil
+	own := index >= 0
+	if own {
+		// Another writer can own a policy with a name of the service. A
+		// policy that is gone counts, because the service deletes the policy
+		// of a deleted project before its login roles.
+		if own, err = s.hasOwnText(ctx, ref, accountRoles[index]); err != nil {
+			return false, err
+		}
+	}
+	if !own {
+		s.logger.DebugContext(ctx, "the login role has no policy of the service, so the service keeps it",
+			"mount", key.mount, "name", key.name)
+	}
+	return own, nil
+}
+
+// hasOwnText reads the ACL policy of role in the project ref, and reports
+// whether its text is a text of the service, or whether OpenBao does not have
+// the policy. It logs a failed read.
+func (s *Syncer) hasOwnText(ctx context.Context, ref projectRef, role accountRole) (bool, error) {
+	name := s.openbao.policyName(ref.cluster, ref.name, role)
+	err := takeToken(ctx)
+	var text string
+	if err == nil {
+		text, err = s.openbao.readPolicy(ctx, name)
+	}
+	switch {
+	case hasOpenBaoStatus(err, http.StatusNotFound):
+		return true, nil
+	case err != nil:
+		s.openbaoObjectFailure(ctx, ref.cluster, "policy", "read", name, err)
+		return false, err
+	}
+	return s.openbao.ownPolicy(text, ref.cluster, ref.name, role), nil
 }
 
 // checkedAsIs reports whether the run checked the project ref, and whether
