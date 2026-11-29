@@ -479,8 +479,8 @@ func (e *namespaceEvents) drop() {
 // keep is the keep function of the scanner for the current event. An event
 // above maxUndecidedEvent holds an event slot, also before the filter knows
 // that it passes. Otherwise a namespace of a project with large labels ends
-// the watches of the project members, because the filter reads the project
-// annotation after the labels. An undecided event above limit is lost.
+// the watches of the project members. The filter reads the project
+// annotation only after the labels. An undecided event above limit is lost.
 func (e *namespaceEvents) keep(part []byte) error {
 	c := &e.cur
 	if c.dropped || c.lost {

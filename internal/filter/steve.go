@@ -438,7 +438,7 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 	set, resp, err := s.cache.do(ctx, key, func() (allowedSet, *http.Response, error) {
 		// A new ServiceAccount token takes the limits of the subject in its
 		// payload at once. A tenant can request new tokens of a ServiceAccount
-		// without a limit, and each new token otherwise has limits of its own.
+		// without a limit. Each new token otherwise has limits of its own.
 		subject, serviceAccount := serviceAccountSubject(auth)
 		if serviceAccount && s.callers.key(caller) == caller {
 			s.callers.bind(caller, slotCaller(cluster, allowedSet{user: subject}, header))

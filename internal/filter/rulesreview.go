@@ -51,9 +51,9 @@ type rulesReview struct {
 // filter does not verify the token. The service learns from the rules review
 // that the token authenticates, but not that the subject is the user of the
 // token. The filter uses the subject to pick the leg of the allowed-set
-// fetch, and as the key of the fetch limits from the first fetch of the
-// token. After the review, the filter also uses it as the user of the slot
-// limits and of the log lines.
+// fetch. From the first fetch of the token on, the subject is also the key of
+// the fetch limits. After the review, the filter also uses it as the user of
+// the slot limits and of the log lines.
 func serviceAccountSubject(auth string) (string, bool) {
 	if len(auth) < len(bearerScheme) || !strings.EqualFold(auth[:len(bearerScheme)], bearerScheme) {
 		return "", false

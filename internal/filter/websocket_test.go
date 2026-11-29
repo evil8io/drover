@@ -655,7 +655,8 @@ func TestUpgradeDropsALargeEventOfANamespaceThatTheCallerCannotSee(t *testing.T)
 }
 
 // TestUpgradeDropsATableRowWithoutAnObject checks that a websocket namespace
-// watch drops a table row without an object, and goes on with the next event.
+// watch drops a table row without an object. The watch goes on with the next
+// event.
 func TestUpgradeDropsATableRowWithoutAnObject(t *testing.T) {
 	t.Parallel()
 	for _, subprotocol := range subprotocols {

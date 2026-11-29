@@ -74,11 +74,11 @@ func TestEventFilterTakesASlotForALargeEventThatPasses(t *testing.T) {
 	}
 }
 
-// TestEventFilterFreesTheSlotOfALargeEventThatItDrops checks that an event of
-// a namespace of another project, with the project label of the caller and
-// large labels, holds one event slot until the end of its metadata. The
-// filter then drops the event, frees the slot, and goes on with the next
-// event.
+// TestEventFilterFreesTheSlotOfALargeEventThatItDrops checks that a large
+// event of a namespace of another project holds one event slot until the end
+// of its metadata. The namespace has the project label of the caller and
+// large labels. The filter then drops the event and frees the slot. It goes
+// on with the next event.
 func TestEventFilterFreesTheSlotOfALargeEventThatItDrops(t *testing.T) {
 	t.Parallel()
 	small := `{"type":"ADDED","object":{"kind":"Namespace","metadata":{"name":"a"}}}`
@@ -98,9 +98,9 @@ func TestEventFilterFreesTheSlotOfALargeEventThatItDrops(t *testing.T) {
 
 // TestEventFilterKeepsALargeEventOfANewNamespaceOfAProjectOfTheCaller checks
 // that the event of a new namespace of a complete project of the caller
-// passes with its exact bytes, also when its labels are above
-// maxUndecidedEvent. The name of the namespace is not in the allowed set yet,
-// so the filter decides at the project annotation after the labels.
+// passes with its exact bytes. Its labels are above maxUndecidedEvent. The
+// name of the namespace is not in the allowed set yet, so the filter decides
+// at the project annotation after the labels.
 func TestEventFilterKeepsALargeEventOfANewNamespaceOfAProjectOfTheCaller(t *testing.T) {
 	t.Parallel()
 	event := largeEvent("new", "p-1", "c-1:p-1", 4*maxUndecidedEvent)
@@ -196,8 +196,8 @@ func TestEventFilterReadsEscapedKeys(t *testing.T) {
 
 // TestEventFilterDecidesEachEventForm checks the decision of the event filter
 // for each form of a watch event. The filter decides as a struct decode of the
-// event into its type, kind, metadata, and rows does: an object or a row
-// without a name passes only in a BOOKMARK, and a value of another JSON kind
+// type, the kind, the metadata, and the rows of the event. An object or a row
+// without a name passes only in a BOOKMARK. A value of another JSON kind
 // drops the event. A second metadata also drops the event.
 func TestEventFilterDecidesEachEventForm(t *testing.T) {
 	t.Parallel()

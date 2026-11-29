@@ -30,8 +30,8 @@ const (
 // setMemoryLimit gives the Go runtime a soft memory limit of percent of the
 // memory limit of the container. The Go runtime does not read the limit of
 // the cgroup. Without a soft limit, the heap can grow until the kernel kills
-// the container. When GOMEMLIMIT is set, the Go runtime uses that value, and
-// setMemoryLimit does not change it.
+// the container. When GOMEMLIMIT is set, the Go runtime uses that value.
+// setMemoryLimit then does not change it.
 func setMemoryLimit(logger *slog.Logger, percent int64) {
 	limit, ok := softMemoryLimit(cgroupMemoryMax, percent, os.Getenv)
 	if !ok {

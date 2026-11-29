@@ -334,11 +334,11 @@ func TestWatchEndsWhenTheLimitOfTheCallerStaysEmpty(t *testing.T) {
 }
 
 // TestWatchEndsWhenTheFetchSlotsStayFull checks that the tracker ends the
-// stream after the ERROR event with the Status 410 Expired, when its re-read
-// gets a 429 of the fetch slots and the last set of the stream is older than
-// two cache TTLs. The fetches of other callers can hold every fetch slot. The
-// event filter then drops each event, and without the end the client does
-// not learn that its view is stale.
+// stream after the ERROR event with the Status 410 Expired. The re-read gets
+// a 429 of the fetch slots while the last set of the stream is older than two
+// cache TTLs. The fetches of other callers can hold every fetch slot. The
+// event filter then drops each event. Without the end, the client does not
+// learn that its view is stale.
 func TestWatchEndsWhenTheFetchSlotsStayFull(t *testing.T) {
 	t.Parallel()
 	release := make(chan struct{})
@@ -382,8 +382,8 @@ func secondTTL(cfg *Config) { cfg.CacheTTL = time.Second }
 // filter does not pass an event of a namespace after the tracker sent its
 // DELETED event, when the fetch of the event filter is throttled. The event
 // filter then decides on the set of the re-read of the tracker. The set of
-// the start of the stream is still inside the age limit of two cache TTLs,
-// and it has the namespace. A shared rate of 0.001 per second gives a burst
+// the start of the stream is still inside the age limit of two cache TTLs.
+// That set has the namespace. A shared rate of 0.001 per second gives a burst
 // of 1, which the start of the stream takes. Steve answers 500 after the
 // re-read, so no later fetch fills the cache.
 func TestWatchDropsAnEventOfANamespaceThatTheTrackerDeleted(t *testing.T) {
@@ -414,8 +414,8 @@ func TestWatchDropsAnEventOfANamespaceThatTheTrackerDeleted(t *testing.T) {
 }
 
 // TestWatchDropsAnEventAfterTheTrackerGetsA403 checks that the tracker clears
-// the last set of the stream on a 403 of the re-read, so a throttled fetch of
-// the event filter does not pass an event of a namespace of the set from
+// the last set of the stream on a 403 of the re-read. A throttled fetch of the
+// event filter then does not pass an event of a namespace of the set from
 // before. The set of the start of the stream is still inside the age limit of
 // two cache TTLs. Steve answers 500 after the 403, so no later fetch fills
 // the cache.
@@ -509,15 +509,15 @@ func TestWatchDropsAnEventWhoseProjectAnnotationDisagreesWithItsLabel(t *testing
 }
 
 // tableEventWithoutObject is the ADDED event of a table watch with
-// includeObject=None: its row has the cells of the namespace hidden, and no
+// includeObject=None. Its row has the cells of the namespace hidden and no
 // object.
 const tableEventWithoutObject = `{"type":"ADDED","object":{"kind":"Table","apiVersion":"meta.k8s.io/v1","metadata":{"resourceVersion":"1"},` +
 	`"columnDefinitions":[],"rows":[{"cells":["hidden","Active","1d"],"object":null}]}}` + "\n"
 
 // TestWatchDropsATableRowWithoutAnObject checks that a watch without a
 // selector drops a table row without an object. The caller has a namespace
-// outside its complete projects, so its watch has no selector, and the row
-// can be of any namespace of the cluster.
+// outside its complete projects, so its watch has no selector. The row can
+// thus be of any namespace of the cluster.
 func TestWatchDropsATableRowWithoutAnObject(t *testing.T) {
 	t.Parallel()
 	allowed := string(eventLine("a"))
@@ -544,8 +544,8 @@ func TestWatchDropsATableRowWithoutAnObject(t *testing.T) {
 }
 
 // serverOrderEvent returns the event of a namespace of project in the form of
-// the API server: the labels before the annotations, and the keys of each map
-// sorted. The namespace has count labels of 48 bytes before its project label.
+// the API server. The labels come before the annotations. The keys of each
+// map are sorted. The namespace has count labels of 48 bytes before its project label.
 func serverOrderEvent(typ, name, project string, count int) string {
 	labels := make([]string, 0, count+1)
 	for i := range count {
@@ -1858,7 +1858,7 @@ func deletedToken(steve http.HandlerFunc) (answer http.HandlerFunc, deleteToken 
 // of a websocket stream after a 401 of the re-read: the client gets only the
 // close frame with status 1000, the service closes the upstream connection
 // while the client keeps its connection, and the watch slot is free. The
-// service closes the client connection closeFrameWait after the end, and that
+// service closes the client connection closeFrameWait after the end. That
 // close also ends the upstream connection. The test thus wants the end of the
 // upstream well before that time.
 func TestUpgradedWatchEndOnA401ClosesItsUpstreamAndFreesItsSlot(t *testing.T) {

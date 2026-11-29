@@ -588,8 +588,8 @@ func TestAllowedSetFetchGivesItsRateTokensBackWithoutASlot(t *testing.T) {
 // TestNewTokensOfOneServiceAccountShareTheFetchSlotsOfItsSubject checks that
 // the first fetches of new tokens of one ServiceAccount take at most
 // maxParallelFetchesPerCaller slots together. A tenant can request new tokens
-// of a ServiceAccount without a limit, so the filter takes the subject in the
-// payload of each token as the caller before the first fetch.
+// of a ServiceAccount without a limit. The filter therefore takes the subject
+// in the payload of each token as the caller before the first fetch.
 func TestNewTokensOfOneServiceAccountShareTheFetchSlotsOfItsSubject(t *testing.T) {
 	t.Parallel()
 	const tokens = 4
