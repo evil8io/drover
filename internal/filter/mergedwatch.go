@@ -41,6 +41,10 @@ const (
 	// event in that buffer, so a small buffer bounds that memory.
 	watchReceiveBuffer = 16 << 10
 
+	// watchConnsRetryAfter is the Retry-After of a merged watch above a
+	// connection limit. A merged watch returns its connections when it ends.
+	watchConnsRetryAfter = 10 * time.Second
+
 	// limitConnections and limitCallerConnections name the limit of the
 	// upstream watch connections that refuses a merged watch.
 	limitConnections       = "connections"
@@ -1022,17 +1026,19 @@ func (c *watchConns) release(caller string, n int) {
 }
 
 // tooManyWatchConns answers a merged watch that needs more upstream watch
-// connections than the service or the caller has left, as tooManyWatches
-// answers a watch above the watch limits.
+// connections than the service or the caller has left. The answer is 429
+// with a Retry-After, and not the 503 of the watch limits. client-go then
+// watches again after a delay, and it does not list again: a list of a
+// merged watch costs one request per namespace of the caller.
 func (s *Service) tooManyWatchConns(req *http.Request, start time.Time, result listResult, limit string) *http.Response {
-	result.outcome, result.status = outcomeCapped, http.StatusServiceUnavailable
+	result.outcome, result.status = outcomeCapped, http.StatusTooManyRequests
 	s.logList(req.Context(), start, result)
 	s.metrics.watchCapped(req.Context(), s.clusters.attribute(result.cluster), limit)
 	message := serviceName + ": the upstream watch connections of the merged watches are at the limit of " + strconv.Itoa(s.watchConns.max)
 	if limit == limitCallerConnections {
 		message = serviceName + ": the upstream watch connections of the merged watches of the caller are at the per-caller limit of " + strconv.Itoa(s.watchConns.perCaller)
 	}
-	return statusResponse(req, http.StatusServiceUnavailable, reasonUnavailable, message)
+	return retryResponse(req, message, watchConnsRetryAfter)
 }
 
 // readClientFrames reads the frames that the client sends on an upgraded

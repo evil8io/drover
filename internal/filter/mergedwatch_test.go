@@ -1416,11 +1416,11 @@ func TestMergedWatchGetsAnEventSlotSoonWhileOtherCallersDoNotRead(t *testing.T) 
 	wantLog(t, h, "ended a merged watch, because its client did not read an event in time", "timeout=100ms")
 }
 
-// TestMergedWatchAboveTheConnectionLimitsGets503 checks that a merged watch
+// TestMergedWatchAboveTheConnectionLimitsGets429 checks that a merged watch
 // that needs more upstream watch connections than the caller or the service
-// has left gets 503, as a watch above the watch limits gets it, and that the
-// end of a merged watch returns its connections.
-func TestMergedWatchAboveTheConnectionLimitsGets503(t *testing.T) {
+// has left gets 429 with a Retry-After, and that the end of a merged watch
+// returns its connections.
+func TestMergedWatchAboveTheConnectionLimitsGets429(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name   string
@@ -1448,8 +1448,18 @@ func TestMergedWatchAboveTheConnectionLimitsGets503(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			unreadMergedWatchIn(t, ctx, h, callerHeader())
 			resp, body := h.do(t, h.request(t, http.MethodGet, podsPath+"?watch=true", nil, test.second))
-			if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), test.text) {
-				t.Fatalf("second merged watch = %d %q, want 503 with %q", resp.StatusCode, body, test.text)
+			if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(body), test.text) {
+				t.Fatalf("second merged watch = %d %q, want 429 with %q", resp.StatusCode, body, test.text)
+			}
+			if got := resp.Header.Get("Retry-After"); got != "10" {
+				t.Errorf("Retry-After = %q, want 10", got)
+			}
+			var status statusBody
+			if err := json.Unmarshal(body, &status); err != nil {
+				t.Fatalf("parse the answer %q: %v", body, err)
+			}
+			if status.Reason != reasonThrottled || status.Details == nil || status.Details.RetryAfterSeconds != 10 {
+				t.Errorf("Status = %+v, want reason %s and retryAfterSeconds 10", status, reasonThrottled)
 			}
 			wantRejected(t, metricReader, test.limit, 1)
 
