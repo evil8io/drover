@@ -1029,6 +1029,101 @@ func TestMergedWatchStaysOpenWithTheSameAllowedSet(t *testing.T) {
 	}
 }
 
+// inflightUsers returns the count of requests of caller that hold or wait for
+// an in-flight slot.
+func inflightUsers(svc *Service, caller string) int {
+	svc.inflight.mu.Lock()
+	defer svc.inflight.mu.Unlock()
+	if entry, ok := svc.inflight.callers[caller]; ok {
+		return entry.users
+	}
+	return 0
+}
+
+// TestMergedWatchEndsOnALostNamespaceWhileAnOpenWaitsForASlot checks that the
+// ticker re-reads the allowed set while the open of a gained namespace waits
+// for an in-flight slot, and that the stream then ends on a lost namespace.
+// The test holds the only in-flight slot of the caller, as the lists of a
+// client that does not read its answers hold such slots.
+func TestMergedWatchEndsOnALostNamespaceWhileAnOpenWaitsForASlot(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release)
+
+	namespaces := newNamespaceSet(steveNamespace{name: "a"})
+	h := newHarnessOpt(t, collectionUpstream(
+		namespaces.handler(),
+		namespaceWatches(release, map[string][]string{"a": {podEvent("a")}, "b": {podEvent("b")}}),
+	), withFanout, shortTTL, func(cfg *Config) { cfg.FanoutMaxInflightPerCaller = 1 })
+
+	_, reader := startMergedWatch(t, h, podsPath+"?watch=true")
+	if got := nextEvent(t, reader); got != podEvent("a") {
+		t.Fatalf("event = %q, want %q", got, podEvent("a"))
+	}
+
+	caller := slotCaller("c-1", allowedSet{user: callerUsername}, callerHeader())
+	if !h.svc.inflight.acquire(context.Background(), caller) {
+		t.Fatal("the test did not get the in-flight slot of the caller")
+	}
+	t.Cleanup(func() { h.svc.inflight.release(caller) })
+
+	namespaces.set(steveNamespace{name: "a"}, steveNamespace{name: "b"})
+	h.clock.advance(time.Minute)
+	if !waitFor(func() bool { return inflightUsers(h.svc, caller) == 2 }) {
+		t.Fatal("the open of the gained namespace did not wait for the in-flight slot")
+	}
+
+	namespaces.set(steveNamespace{name: "b"})
+	h.clock.advance(time.Minute)
+	wantExpiredEvent(t, nextEvent(t, reader), "lost a namespace")
+	wantCleanEnd(t, reader, "the stream stayed open after the caller lost a namespace")
+}
+
+// TestMergedWatchEndsWhenTheAllowedSetIsNotRead checks that the stream ends,
+// after the ERROR event with the Status 410 Expired, when no re-read of the
+// allowed set succeeds within the bound. A re-read that does not answer
+// counts as a failed re-read at the bound. Without this end, a caller that
+// loses a namespace in that time keeps the events of that namespace.
+func TestMergedWatchEndsWhenTheAllowedSetIsNotRead(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name string
+		fail http.HandlerFunc
+	}{
+		{"steve answers 500", errorStatus},
+		{"steve does not answer", func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			defer close(release)
+
+			var failed atomic.Bool
+			steve := func(w http.ResponseWriter, r *http.Request) {
+				if failed.Load() {
+					test.fail(w, r)
+					return
+				}
+				steveHandler("a")(w, r)
+			}
+			h := newHarnessOpt(t, collectionUpstream(
+				steve, namespaceWatches(release, map[string][]string{"a": {podEvent("a")}}),
+			), withFanout, shortTTL, func(cfg *Config) { cfg.staleAfter = 200 * time.Millisecond })
+
+			_, reader := startMergedWatch(t, h, podsPath+"?watch=true")
+			if got := nextEvent(t, reader); got != podEvent("a") {
+				t.Fatalf("event = %q, want %q", got, podEvent("a"))
+			}
+
+			failed.Store(true)
+			h.clock.advance(time.Minute)
+			wantExpiredEvent(t, nextEvent(t, reader), "could not read the allowed namespaces")
+			wantCleanEnd(t, reader, "the stream stayed open without a read of the allowed set")
+			wantLog(t, h, "ended a merged watch, because the allowed namespaces of the caller could not be read")
+		})
+	}
+}
+
 // openWatchCount returns the value of drover.filter.watches.open.
 func openWatchCount(t *testing.T, reader *sdkmetric.ManualReader) int64 {
 	t.Helper()

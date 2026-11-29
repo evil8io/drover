@@ -97,6 +97,10 @@ type Config struct {
 	TracerProvider trace.TracerProvider
 	// Now gives the time to the cache. Nil selects time.Now.
 	Now func() time.Time
+
+	// staleAfter replaces the default bound on the age of the allowed set of
+	// a merged watch, for a test.
+	staleAfter time.Duration
 }
 
 // Service proxies a Rancher server. It implements http.Handler.
@@ -118,6 +122,9 @@ type Service struct {
 	fanoutConcurrency        int
 	inflight                 *inflightSlots
 	fanoutMaxWatchNamespaces int
+	// staleAfter is the time without a successful re-read of the allowed set
+	// after which a merged watch ends.
+	staleAfter time.Duration
 
 	draining atomic.Bool
 	watches  *watchRegistry
@@ -208,6 +215,10 @@ func New(cfg Config) (*Service, error) {
 	if fanoutMaxWatchNamespaces <= 0 {
 		fanoutMaxWatchNamespaces = defaultFanoutMaxWatchNamespaces
 	}
+	staleAfter := cfg.staleAfter
+	if staleAfter <= 0 {
+		staleAfter = 2 * ttl
+	}
 	meterProvider := cfg.MeterProvider
 	if meterProvider == nil {
 		meterProvider = otel.GetMeterProvider()
@@ -243,6 +254,7 @@ func New(cfg Config) (*Service, error) {
 		fanoutConcurrency:        fanoutConcurrency,
 		inflight:                 newInflightSlots(fanoutMaxInflight, fanoutMaxInflightPerCaller),
 		fanoutMaxWatchNamespaces: fanoutMaxWatchNamespaces,
+		staleAfter:               staleAfter,
 	}
 	svc.proxy = &httputil.ReverseProxy{
 		Rewrite:       svc.rewrite,

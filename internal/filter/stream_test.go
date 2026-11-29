@@ -612,9 +612,12 @@ func (p *projectSet) handler() http.HandlerFunc {
 }
 
 // shortTTL shortens the cache TTL, which is also the interval of the ticker
-// that re-reads the projects of a watch.
+// that re-reads the projects of a watch. It keeps the bound on the age of the
+// allowed set of a merged watch long, because a fetch under the race detector
+// can take longer than two short TTLs.
 func shortTTL(cfg *Config) {
 	cfg.CacheTTL = 20 * time.Millisecond
+	cfg.staleAfter = 10 * time.Second
 }
 
 // openWatch answers a watch with one BOOKMARK event, and keeps the stream

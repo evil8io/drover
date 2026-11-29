@@ -676,16 +676,33 @@ func (m *watchMerge) endAfter(ctx context.Context, timeout time.Duration) {
 	}
 }
 
+// openResult is the result of one try to open the upstream watch of a
+// namespace.
+type openResult struct {
+	name   string
+	opened bool
+}
+
 // trackAllowedSet re-reads the allowed namespaces of the caller once per cache
 // TTL, through the cache of a plain list, so it adds no request beyond the one
 // fetch per cache TTL. A gained namespace joins the running merge through
 // addWatch. A lost namespace ends the stream, and so does a gain above the
 // fan-out watch limit. Both ends send the ERROR event of expire first.
 //
+// An upstream watch goes on with the events of its namespace after the caller
+// loses that namespace, so the stream also ends when no re-read succeeds
+// within staleAfter. A re-read that is still open at that time fails. Each try
+// of addWatch runs in a goroutine of its own, because it waits for an
+// in-flight slot of the caller, and the clients of the caller can hold every
+// such slot.
+//
 // A namespace whose upstream watch does not open gets a new try on each next
 // tick, up to watchOpenTries tries in total. This applies to a name of the
 // first set that has no stream in streams, and to a gained name.
 func (s *Service) trackAllowedSet(ctx context.Context, req *http.Request, target collectionTarget, names []string, streams []upstreamWatch, merge *watchMerge) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	watched := slices.Clone(names)
 	failedOpens := make(map[string]int)
 	for _, name := range names {
@@ -693,22 +710,47 @@ func (s *Service) trackAllowedSet(ctx context.Context, req *http.Request, target
 			failedOpens[name] = 1
 		}
 	}
+	opening := make(map[string]bool)
+	opened := make(chan openResult)
+
+	// The value of a tick is the time for which the ticker planned the tick,
+	// not the time of the receive. A bound from that value thus falls on a
+	// planned tick, and not one tick later.
+	stale := time.Now().Add(s.staleAfter)
 	ticker := time.NewTicker(s.cache.ttl)
 	defer ticker.Stop()
 
 	for {
+		var tick time.Time
 		select {
 		case <-ctx.Done():
 			return
 		case <-merge.stop:
 			return
-		case <-ticker.C:
+		case result := <-opened:
+			delete(opening, result.name)
+			if result.opened || failedOpens[result.name]+1 >= watchOpenTries {
+				delete(failedOpens, result.name)
+			} else {
+				failedOpens[result.name]++
+			}
+			continue
+		case tick = <-ticker.C:
 		}
 
-		set, ok := s.trackedSet(ctx, target.cluster, req.Header)
+		readCtx, cancelRead := context.WithDeadline(ctx, stale)
+		set, ok := s.trackedSet(readCtx, target.cluster, req.Header)
+		cancelRead()
 		if !ok {
+			if ctx.Err() == nil && !time.Now().Before(stale) {
+				merge.expire(serviceName+": the filter could not read the allowed namespaces of the caller",
+					"ended a merged watch, because the allowed namespaces of the caller could not be read",
+					"timeout", s.staleAfter.String())
+				return
+			}
 			continue
 		}
+		stale = tick.Add(s.staleAfter)
 		if slices.ContainsFunc(watched, func(name string) bool { return !slices.Contains(set.names, name) }) {
 			merge.expire(serviceName+": the caller lost a namespace of the merged watch",
 				"ended a merged watch, because the allowed namespaces of the caller changed")
@@ -726,24 +768,27 @@ func (s *Service) trackAllowedSet(ctx context.Context, req *http.Request, target
 			failedOpens[name] = 0
 		}
 		for _, name := range watched {
-			failed, pending := failedOpens[name]
-			if !pending {
+			if _, pending := failedOpens[name]; !pending || opening[name] {
 				continue
 			}
-			if s.addWatch(ctx, req, target, name, merge) || failed+1 >= watchOpenTries {
-				delete(failedOpens, name)
-				continue
-			}
-			failedOpens[name] = failed + 1
+			opening[name] = true
+			go func() {
+				result := openResult{name: name, opened: s.addWatch(ctx, req, target, name, merge)}
+				select {
+				case opened <- result:
+				case <-ctx.Done():
+				}
+			}()
 		}
 	}
 }
 
 // addWatch opens the upstream watch of a gained namespace, and adds it to the
-// running merge. The open holds an in-flight slot of the caller until its
-// upstream answers. The request has no resourceVersion, so the upstream sends
-// an ADDED event for every object that exists, then the live events. It
-// reports whether the namespace joined the merge.
+// running merge. It waits for an in-flight slot of the caller against ctx,
+// and the open holds that slot until its upstream answers. The request has no
+// resourceVersion, so the upstream sends an ADDED event for every object that
+// exists, then the live events. It reports whether the namespace joined the
+// merge.
 func (s *Service) addWatch(ctx context.Context, req *http.Request, target collectionTarget, name string, merge *watchMerge) bool {
 	out := namespacedWatchRequest(req, target, name)
 	query := out.URL.Query()
@@ -766,7 +811,7 @@ func (s *Service) addWatch(ctx context.Context, req *http.Request, target collec
 		_ = body.Close()
 		return false
 	}
-	go merge.follow(ctx, upstreamWatch{namespace: name, body: body})
+	go merge.follow(req.Context(), upstreamWatch{namespace: name, body: body})
 	s.logger.InfoContext(ctx, "added a namespace to a merged watch",
 		"cluster", target.cluster, "resource", target.resource, "namespace", name)
 	return true
