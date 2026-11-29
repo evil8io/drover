@@ -55,8 +55,9 @@ type Config struct {
 	// rate, and at least 1.
 	FetchRate float64
 	// FetchRatePerCaller is the fetches per second that the rate limit of one
-	// caller credential allows, for a fetch of an allowed set. Zero selects 5.
-	// The burst is twice the rate, and at least 1.
+	// caller allows, for a fetch of an allowed set. A caller is a credential
+	// until a fetch resolves the user of that credential, and that user after
+	// it. Zero selects 5. The burst is twice the rate, and at least 1.
 	FetchRatePerCaller float64
 	// Fanout answers a cluster-wide list of a namespaced kind with one
 	// request per allowed namespace. It is off by default, because it makes

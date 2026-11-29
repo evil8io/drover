@@ -24,7 +24,7 @@ The service handles two request patterns from a Rancher kubeconfig. With `--fano
    - A caller with a namespace outside its complete projects does not get a selector. A single label selector cannot match that namespace and the projects of the caller at the same time.
 
    The service keeps every Accept entry of the caller with the media type `application/json` in the new request, for example a table request from kubectl. It drops every other entry, for example protobuf or CBOR. When no entry remains, the service sets `application/json`.
-6. The service sends the new request to Rancher, and it streams the answer to the client. The event filter runs on every watch, also on a watch with a selector. The event filter passes an event when every namespace in the event is in the allowed set. It also passes an event when the `field.cattle.io/projectId` label of the event matches a complete project of the caller. The event filter drops every other `ADDED`, `MODIFIED`, or `DELETED` event.
+6. The service sends the new request to Rancher, and it streams the answer to the client. The event filter runs on every watch, also on a watch with a selector. The event filter passes an event when every namespace in the event is in the allowed set. It also passes an event when the `field.cattle.io/projectId` label of the event matches a complete project of the caller. The event filter drops every other `ADDED`, `MODIFIED`, or `DELETED` event. When the fetch of the allowed set gets a 429 error of a fetch rate limit, the event filter uses the last allowed set of the stream.
 
    The event filter checks a `BOOKMARK` event with a name in the same way. It passes a `BOOKMARK` event without a name. It passes an `ERROR` event only when the object of the event is a `Status`. It drops an event of another type, and a value that is not a watch event.
 
@@ -39,6 +39,8 @@ A request is a watch when its `watch` parameter is present with a value other th
 The cache of allowed sets has one entry per cluster and per credential that Rancher reads. The credential is the token in the first `Authorization` value. For the scheme `Bearer`, the token is the text after the scheme. For the scheme `Basic`, the token is the URL base64 decoding of that text. The scheme can be in any case. More than one space can follow the scheme. When the first `Authorization` value is blank or absent, the credential is the first `R_SESS` cookie.
 
 All these forms of one token are the same credential, and thus have one cache entry. A second `Authorization` value, a second `R_SESS` cookie, and any other cookie are not part of the cache key.
+
+The cache keeps a 401 or a 403 error of the fetch for one cache TTL, as it keeps an allowed set. A fetch that started runs to its end, also when the client closes its connection. The service keeps the answer of that fetch in the cache.
 
 To fetch the allowed set, the service reads from Steve, from the project list, or from the rules review. When one of these reads gets a 401 or 403 error, the caller gets the native 403 error of its own request, with its message. The native 403 error is the answer of Rancher to the original request of the caller. A client that gets a 401 error for a valid token authenticates again. The native answer contains the name of the permission that the caller does not have. The service returns a 429 error of a fetch rate limit to the caller unchanged.
 
@@ -206,7 +208,7 @@ Run `drover api-filter [flags]` to start the service.
 | `--cache-ttl` | `15s` | The lifetime of a cached allowed set. |
 | `--max-cache-entries` | `1000` | The hard limit on the count of cached allowed sets. |
 | `--fetch-rate` | `50` | The shared rate limit for the fetch of an allowed set, in fetches per second. The burst is twice the rate. |
-| `--fetch-rate-per-caller` | `5` | The rate limit of one caller credential for the fetch of an allowed set, in fetches per second. The burst is twice the rate. |
+| `--fetch-rate-per-caller` | `5` | The rate limit of one caller for the fetch of an allowed set, in fetches per second. The burst is twice the rate. |
 | `--fanout` | `false` | When the flag is on, the service answers a cluster-wide list of a namespaced kind with one request per allowed namespace. |
 | `--fanout-max-namespaces` | `200` | The count of allowed namespaces above which the service answers a cluster-wide list of a namespaced kind with a 403 error. |
 | `--fanout-concurrency` | `16` | The count of namespaced requests of one fan-out that run at the same time. The service also uses this count to limit the memory of one fan-out. |
@@ -234,6 +236,8 @@ A chunked watch stream of a client that does not read has the same problem. Afte
 
 For `--max-watches-per-caller` and `--fanout-max-inflight-per-caller`, a caller is one Rancher user, the user in the SelfSubjectReview of the caller. A user with more than one token is one caller. A ServiceAccount is one caller per cluster, by the subject in the payload of its token. The service does not verify that subject (see Logging). When the service cannot read the user, a caller is one credential.
 
+For `--fetch-rate-per-caller`, a caller is one credential until the first fetch of an allowed set with that credential. The service reads the user in that fetch. After that fetch, a caller is that user, as for the two flags above. The credential then takes the limit of the user, with the tokens that its first fetch took.
+
 The upstream is the Rancher Service inside the cluster, for example `http://rancher.cattle-system.svc`. The public hostname is not a valid upstream, because the Gateway or the Ingress routes the filtered paths on that hostname back to the service.
 
 The service also starts without a token file. Until the token file contains a token, the service returns a 502 Status on a filtered request.
@@ -244,7 +248,7 @@ The service always answers `GET /healthz` with status 200 and body `ok`. It answ
 
 | Difference | Detail |
 | --- | --- |
-| Cache delay | A role change becomes visible after the delay of Rancher plus the cache TTL. On an open watch, the delay of the service can reach two cache TTLs, because at a re-read, the service can read a cached set that is one TTL old. |
+| Cache delay | A role change becomes visible after the delay of Rancher plus the cache TTL. On an open watch, the delay of the service can reach two cache TTLs, because at a re-read, the service can read a cached set that is one TTL old. While a fetch rate limit has no free token, the event filter of an open namespace watch uses the last allowed set of the stream, so the delay is longer. |
 | Field selector | The answer to a field selector on a name outside the allowed set is an empty list. The answer to a `get` on that name is Forbidden. |
 | Namespace cap | A caller with more than 20,000 allowed namespace names gets an error, not a list. |
 | Fan-out cap | A cluster-wide list gets a 403 error, without a fan-out, when the caller has more than `--fanout-max-namespaces` allowed namespaces. |

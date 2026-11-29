@@ -149,7 +149,7 @@ func TestFetchThrottledAnswers429(t *testing.T) {
 
 // TestFetchThrottledPerCaller checks that the misses of one credential past
 // the burst of the limit per caller answer 429, while a fetch of another
-// credential still gets a token. A denied Steve answer is not cached, so
+// credential still gets a token. A failed Steve answer is not cached, so
 // each request of that credential is a miss.
 func TestFetchThrottledPerCaller(t *testing.T) {
 	t.Parallel()
@@ -159,7 +159,7 @@ func TestFetchThrottledPerCaller(t *testing.T) {
 	const attacker = "Bearer attacker"
 	steve := func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == attacker {
-			http.Error(w, "forbidden", http.StatusForbidden)
+			errorStatus(w, r)
 			return
 		}
 		steveHandler("a")(w, r)
@@ -173,8 +173,8 @@ func TestFetchThrottledPerCaller(t *testing.T) {
 	attackerHeader := http.Header{"Authorization": []string{attacker}}
 
 	resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, attackerHeader))
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("status = %d, want the 403 of Steve inside the burst", resp.StatusCode)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want the 502 of the failed fetch inside the burst", resp.StatusCode)
 	}
 
 	resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, attackerHeader))
@@ -210,19 +210,153 @@ func TestFetchThrottledPerCaller(t *testing.T) {
 	}
 }
 
-// TestCallerLimitersStayBounded checks that more caller credentials than the
-// cache bound leave that count of limiters per caller, and that the limiter
-// with the oldest refill goes first.
+// clusterUpstream routes the list flow of a caller in any cluster, with the
+// handlers of Steve and of the caller identity lookup.
+func clusterUpstream(steve, identity http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, rest, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/k8s/clusters/"), "/")
+		switch {
+		case r.URL.Path == projectsPath:
+			projectsHandler()(w, r)
+		case rest == "v1/namespaces":
+			steve(w, r)
+		case rest == "apis/authentication.k8s.io/v1/selfsubjectreviews":
+			identity(w, r)
+		case r.Header.Get("Authorization") == serviceAuth:
+			namespaceListHandler(w, r)
+		default:
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}
+	}
+}
+
+// TestFetchLimitPerCallerIsSharedByTheTokensOfOneUser checks that two tokens
+// of one user take one fetch limiter once a fetch resolved that user. The
+// first fetch of each token takes a token of the limiter of that token,
+// because the user is not known before it. A rate of 0.1 per second gives a
+// burst of 1, and the next token is 10 s away, above fetchWaitCap. The list
+// in the second cluster misses the cache.
+func TestFetchLimitPerCallerIsSharedByTheTokensOfOneUser(t *testing.T) {
+	t.Parallel()
+	h := newHarnessOpt(t, clusterUpstream(steveHandler("a"), selfSubjectReviewHandler("u-shared")), func(cfg *Config) {
+		cfg.FetchRatePerCaller = 0.1
+	})
+	first := http.Header{"Authorization": []string{"Bearer token-1"}}
+	second := http.Header{"Authorization": []string{"Bearer token-2"}}
+	for _, header := range []http.Header{first, second} {
+		resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, header))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status of the first fetch = %d, want 200", resp.StatusCode)
+		}
+	}
+	h.clock.advance(10 * time.Second)
+
+	const otherList = "/k8s/clusters/c-2/api/v1/namespaces"
+	resp, _ := h.do(t, h.request(t, http.MethodGet, otherList, nil, first))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status of the first token = %d, want 200", resp.StatusCode)
+	}
+	resp, body := h.do(t, h.request(t, http.MethodGet, otherList, nil, second))
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status of the second token = %d, want 429, because the limiter of the user has no token", resp.StatusCode)
+	}
+	var status statusBody
+	if err := json.Unmarshal(body, &status); err != nil {
+		t.Fatalf("unmarshal status body: %v", err)
+	}
+	if want := serviceName + ": the fetch rate limit per caller has no free token"; status.Message != want {
+		t.Errorf("message = %q, want %q", status.Message, want)
+	}
+}
+
+// TestAllowedSetCachesADeniedFetchForOneTTL checks that a 401 or a 403 of
+// Steve costs one fetch per cache TTL, and that the caller gets the native
+// 403 on each request.
+func TestAllowedSetCachesADeniedFetchForOneTTL(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t, listUpstream(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, http.StatusText(status), status)
+			}, namespaceListHandler))
+
+			for i := range 3 {
+				resp, body := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+				if resp.StatusCode != http.StatusForbidden || string(body) != "forbidden\n" {
+					t.Fatalf("request %d = %d %q, want the native 403", i, resp.StatusCode, body)
+				}
+			}
+			if got := h.upstream.countPath(stevePath); got != 1 {
+				t.Fatalf("Steve requests = %d, want 1 inside one cache TTL", got)
+			}
+
+			h.clock.advance(defaultCacheTTL)
+			resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("status after the TTL = %d, want the native 403", resp.StatusCode)
+			}
+			if got := h.upstream.countPath(stevePath); got != 2 {
+				t.Errorf("Steve requests = %d, want 2 after the TTL", got)
+			}
+		})
+	}
+}
+
+// TestAllowedSetFetchCompletesAfterTheCallerCancels checks that a caller that
+// ends its request during the fetch gets its context error at once, and that
+// the fetch runs on and fills the cache for the next request.
+func TestAllowedSetFetchCompletesAfterTheCallerCancels(t *testing.T) {
+	t.Parallel()
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	h := newHarness(t, listUpstream(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		steveHandler("a")(w, r)
+	}, namespaceListHandler))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errs := make(chan error, 1)
+	go func() {
+		_, _, err := h.svc.allowed(ctx, "c-1", callerHeader())
+		errs <- err
+	}()
+	<-arrived
+	cancel()
+	if err := <-errs; !errors.Is(err, context.Canceled) {
+		t.Fatalf("allowed = %v, want context.Canceled", err)
+	}
+	close(release)
+
+	set, denied, err := h.svc.allowed(context.Background(), "c-1", callerHeader())
+	if denied != nil || err != nil {
+		t.Fatalf("allowed: denied=%v err=%v", denied, err)
+	}
+	if !slices.Equal(set.names, []string{"a"}) {
+		t.Errorf("names = %v, want [a]", set.names)
+	}
+	if got := h.upstream.countPath(stevePath); got != 1 {
+		t.Errorf("Steve requests = %d, want 1, the fetch of the canceled caller must fill the cache", got)
+	}
+}
+
+// TestCallerLimitersStayBounded checks that more callers than the cache bound
+// leave that count of limiters per caller, and that the limiter with the
+// oldest refill goes first. Each fetch resolves the user of its token, so the
+// limiter of each caller is the limiter of its user.
 func TestCallerLimitersStayBounded(t *testing.T) {
 	t.Parallel()
 	h := newHarnessOpt(t, listUpstream(steveHandler("a"), namespaceListHandler), func(cfg *Config) {
 		cfg.MaxCacheEntries = 2
 	})
 
-	headers := make([]http.Header, 0, 5)
 	for i := range 5 {
 		header := http.Header{"Authorization": []string{fmt.Sprintf("Bearer caller-%d", i)}}
-		headers = append(headers, header)
 		resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, header))
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("request %d status = %d, want 200", i, resp.StatusCode)
@@ -236,9 +370,12 @@ func TestCallerLimitersStayBounded(t *testing.T) {
 		t.Errorf("limiters = %d, want 2", got)
 	}
 	for _, i := range []int{3, 4} {
-		if _, ok := h.svc.callers.limiters[callerHash(headers[i])]; !ok {
+		if _, ok := h.svc.callers.limiters[hashKey(fmt.Sprintf("user\nu-caller-%d", i))]; !ok {
 			t.Errorf("the limiter of caller-%d is evicted, want the two newest kept", i)
 		}
+	}
+	if got := len(h.svc.callers.users); got != 2 {
+		t.Errorf("bound credentials = %d, want 2", got)
 	}
 }
 

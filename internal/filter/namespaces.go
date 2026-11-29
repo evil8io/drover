@@ -115,8 +115,10 @@ func (s *Service) roundTripNamespaces(req *http.Request, cluster string) (*http.
 	// A watch answer has the events in a chunked body, or in the websocket
 	// frames of an upgraded connection. An error status has no events.
 	if watch {
+		// Only the relay goroutine of the stream calls allow.
+		last := set
 		allow := func(name string, labels map[string]string) bool {
-			return s.allowedNamespace(req.Context(), cluster, req.Header, name, labels)
+			return s.allowedNamespace(req.Context(), cluster, req.Header, &last, name, labels)
 		}
 		var relay *watchRelay
 		switch filtered.StatusCode {

@@ -221,6 +221,41 @@ func TestWatchDropsDisallowedNamespace(t *testing.T) {
 	}
 }
 
+// TestWatchKeepsTheLastAllowedSetWhenTheFetchIsThrottled checks that the
+// event filter decides on the last allowed set of the stream when the cache
+// entry expired and the shared fetch limit has no token. A rate of 0.001 per
+// second gives a burst of 1, which the first fetch takes.
+func TestWatchKeepsTheLastAllowedSetWhenTheFetchIsThrottled(t *testing.T) {
+	t.Parallel()
+	send := make(chan struct{})
+	h := newHarnessOpt(t, listUpstream(steveHandler("a"), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", jsonContentType)
+		w.WriteHeader(http.StatusOK)
+		writeWatchLines(w, nil)
+		<-send
+		_, _ = io.WriteString(w, namespaceLine(watchAdded, "a", "")+namespaceLine(watchAdded, "z", ""))
+	}), func(cfg *Config) { cfg.FetchRate = 0.001 })
+
+	resp, err := h.proxy.Client().Do(h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	h.clock.advance(defaultCacheTTL)
+	close(send)
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read the stream: %v", err)
+	}
+	if want := namespaceLine(watchAdded, "a", ""); string(body) != want {
+		t.Errorf("body = %q, want only the event of the allowed namespace %q", body, want)
+	}
+}
+
 func TestWatchAllowsProjectMember(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, listUpstreamWithProjects(

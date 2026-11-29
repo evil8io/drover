@@ -97,14 +97,24 @@ type allowedSet struct {
 
 // allowedNamespace reports whether the caller may see the namespace: its name
 // is in the cached name set, or its project label matches one of the cached
-// project ids of the caller. A cache error or a denial answers false.
-func (s *Service) allowedNamespace(ctx context.Context, cluster string, header http.Header, name string, labels map[string]string) bool {
+// project ids of the caller. A cache error or a denial answers false. A 429 of
+// a fetch rate limit takes last, the set of the last answer, so an open stream
+// does not drop the events of the caller while another caller empties the
+// shared limit. allowedNamespace keeps each new set in last.
+func (s *Service) allowedNamespace(ctx context.Context, cluster string, header http.Header, last *allowedSet, name string, labels map[string]string) bool {
 	set, denied, err := s.allowed(ctx, cluster, header)
-	if denied != nil {
-		_ = denied.Body.Close()
-	}
-	if denied != nil || err != nil {
+	switch {
+	case err != nil:
 		return false
+	case denied != nil:
+		throttled := denied.StatusCode == http.StatusTooManyRequests
+		_ = denied.Body.Close()
+		if !throttled {
+			return false
+		}
+		set = *last
+	default:
+		*last = set
 	}
 	if slices.Contains(set.names, name) {
 		return true
@@ -114,9 +124,9 @@ func (s *Service) allowedNamespace(ctx context.Context, cluster string, header h
 }
 
 // allowed returns the cached allowed set of the caller. A non-nil response is
-// the 401 or 403 answer of Steve, of the project list, or of the rules review,
-// a 403 for a ServiceAccount caller whose rules name no namespace, or the 429
-// answer of a fetch rate limit, for the caller.
+// a Status with the 401 or 403 of Steve, of the project list, or of the rules
+// review, a 403 for a ServiceAccount caller whose rules name no namespace, or
+// the 429 answer of a fetch rate limit, for the caller.
 func (s *Service) allowed(ctx context.Context, cluster string, header http.Header) (allowedSet, *http.Response, error) {
 	auth := header.Get("Authorization")
 	cookie := strings.Join(header.Values("Cookie"), "; ")
@@ -133,7 +143,14 @@ func (s *Service) allowed(ctx context.Context, cluster string, header http.Heade
 				return allowedSet{}, throttled, err
 			}
 		}
-		return s.fetchAllowed(ctx, cluster, auth, cookie)
+		// The fetch runs to its end and fills the cache, also when the caller
+		// goes away. Otherwise a caller that cancels each request costs one
+		// fetch per request.
+		set, resp, err := s.fetchAllowed(context.WithoutCancel(ctx), cluster, auth, cookie)
+		if err == nil && resp == nil && set.user != "" {
+			s.callers.bind(caller, slotCaller(cluster, set, header))
+		}
+		return set, resp, err
 	})
 	if err == nil && resp == nil && set.denied {
 		return allowedSet{}, statusResponse(nil, http.StatusForbidden, reasonForbidden, serviceName+": the rules of the caller name no namespace"), nil
@@ -609,9 +626,33 @@ func (s *Service) fetchCallerName(ctx context.Context, cluster, auth, cookie str
 	return review.Status.UserInfo.Username
 }
 
+// cacheEntry is one cached answer of a fetch: an allowed set, or the status of
+// a denied fetch when status is not zero.
 type cacheEntry struct {
 	set     allowedSet
+	status  int
 	expires time.Time
+}
+
+// answer returns the set of the entry, or a Status with its denial.
+func (e cacheEntry) answer() (allowedSet, *http.Response, error) {
+	if e.status == 0 {
+		return e.set, nil, nil
+	}
+	reason := reasonForbidden
+	if e.status == http.StatusUnauthorized {
+		reason = reasonUnauthorized
+	}
+	return allowedSet{}, statusResponse(nil, e.status, reason, serviceName+": the allowed set fetch answered "+http.StatusText(e.status)), nil
+}
+
+// fetchCall is one running fetch of a cache key. The fetch goroutine sets the
+// answer before it closes done.
+type fetchCall struct {
+	done chan struct{}
+	set  allowedSet
+	resp *http.Response
+	err  error
 }
 
 type cache struct {
@@ -620,7 +661,7 @@ type cache struct {
 	now        func() time.Time
 	mu         sync.Mutex
 	entries    map[string]cacheEntry
-	inflight   map[string]chan struct{}
+	inflight   map[string]*fetchCall
 }
 
 func newCache(ttl time.Duration, maxEntries int, now func() time.Time) *cache {
@@ -629,47 +670,67 @@ func newCache(ttl time.Duration, maxEntries int, now func() time.Time) *cache {
 		maxEntries: maxEntries,
 		now:        now,
 		entries:    make(map[string]cacheEntry),
-		inflight:   make(map[string]chan struct{}),
+		inflight:   make(map[string]*fetchCall),
 	}
 }
 
-// do returns the cached set for the key. Concurrent misses of one key do one
-// fetch. An error and a response for the caller are not cached.
+// do returns the cached answer for the key. Concurrent misses of one key do
+// one fetch. The fetch runs in a goroutine of its own, and the caller that
+// starts it waits for it as the other callers do, so a caller that goes away
+// does not end the fetch. The cache keeps a set, and a 401 or a 403 of the
+// fetch, for one TTL. A denied caller then costs one fetch per TTL, not one
+// per request. An error and any other response are not cached.
 func (c *cache) do(ctx context.Context, key string, fetch func() (allowedSet, *http.Response, error)) (allowedSet, *http.Response, error) {
 	for {
 		c.mu.Lock()
 		if entry, ok := c.entries[key]; ok && c.now().Before(entry.expires) {
 			c.mu.Unlock()
-			return entry.set, nil, nil
+			return entry.answer()
 		}
-		if done, ok := c.inflight[key]; ok {
-			c.mu.Unlock()
-			select {
-			case <-done:
-				continue
-			case <-ctx.Done():
-				return allowedSet{}, nil, ctx.Err()
-			}
-		}
-		done := make(chan struct{})
-		c.inflight[key] = done
-		c.mu.Unlock()
-
-		set, resp, err := fetch()
-
-		c.mu.Lock()
-		delete(c.inflight, key)
-		if err == nil && resp == nil {
-			c.removeExpired()
-			for len(c.entries) > 0 && len(c.entries) >= c.maxEntries {
-				c.evictEarliest()
-			}
-			c.entries[key] = cacheEntry{set: set, expires: c.now().Add(c.ttl)}
+		call, running := c.inflight[key]
+		if !running {
+			call = &fetchCall{done: make(chan struct{})}
+			c.inflight[key] = call
+			go c.run(key, call, fetch)
 		}
 		c.mu.Unlock()
-		close(done)
-		return set, resp, err
+
+		select {
+		case <-call.done:
+		case <-ctx.Done():
+			return allowedSet{}, nil, ctx.Err()
+		}
+		if !running {
+			return call.set, call.resp, call.err
+		}
 	}
+}
+
+// run does the fetch of call, and puts an answer that the cache keeps into
+// the entries.
+func (c *cache) run(key string, call *fetchCall, fetch func() (allowedSet, *http.Response, error)) {
+	set, resp, err := fetch()
+	entry, keep := cacheEntry{set: set}, err == nil && resp == nil
+	if err == nil && resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		_ = resp.Body.Close()
+		entry, keep = cacheEntry{status: resp.StatusCode}, true
+		set, resp, err = entry.answer()
+	}
+
+	c.mu.Lock()
+	delete(c.inflight, key)
+	if keep {
+		c.removeExpired()
+		for len(c.entries) > 0 && len(c.entries) >= c.maxEntries {
+			c.evictEarliest()
+		}
+		entry.expires = c.now().Add(c.ttl)
+		c.entries[key] = entry
+	}
+	c.mu.Unlock()
+
+	call.set, call.resp, call.err = set, resp, err
+	close(call.done)
 }
 
 func (c *cache) removeExpired() {
@@ -773,8 +834,11 @@ func (l *limiter) lastRefill() time.Time {
 	return l.last
 }
 
-// callerLimiters has one fetch limiter per caller credential, keyed on the
-// callerHash of the headers. The set has at most maxEntries limiters.
+// callerLimiters has one fetch limiter per caller. A credential, keyed on the
+// callerHash of the headers, has its own limiter until bind records its user.
+// From then on, the credential takes the limiter of that user, because a user
+// can make more tokens. The set has at most maxEntries limiters and at most
+// maxEntries bound credentials.
 type callerLimiters struct {
 	rate       float64
 	burst      float64
@@ -783,6 +847,13 @@ type callerLimiters struct {
 
 	mu       sync.Mutex
 	limiters map[string]*limiter
+	users    map[string]boundUser
+}
+
+// boundUser is the user key of one credential, and the time of its bind.
+type boundUser struct {
+	key   string
+	bound time.Time
 }
 
 func newCallerLimiters(rate, burst float64, maxEntries int, now func() time.Time) *callerLimiters {
@@ -792,14 +863,60 @@ func newCallerLimiters(rate, burst float64, maxEntries int, now func() time.Time
 		maxEntries: maxEntries,
 		now:        now,
 		limiters:   make(map[string]*limiter),
+		users:      make(map[string]boundUser),
 	}
 }
 
-// get returns the limiter of the caller key. A new key gets a full bucket.
-// At the bound, the limiter with the oldest refill goes first.
-func (c *callerLimiters) get(key string) *limiter {
+// bind makes user the limiter key of the credential key. The limiter of the
+// credential becomes the limiter of the user when the user has none, so the
+// tokens that the first fetch took stay taken. At the bound, the oldest bind
+// goes first.
+func (c *callerLimiters) bind(credential, user string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if bound, ok := c.users[credential]; ok && bound.key == user {
+		c.users[credential] = boundUser{key: user, bound: c.now()}
+		return
+	}
+	if l, ok := c.limiters[credential]; ok {
+		if _, taken := c.limiters[user]; !taken {
+			c.limiters[user] = l
+		}
+		delete(c.limiters, credential)
+	}
+	if _, ok := c.users[credential]; !ok {
+		for len(c.users) > 0 && len(c.users) >= c.maxEntries {
+			c.evictOldestBind()
+		}
+	}
+	c.users[credential] = boundUser{key: user, bound: c.now()}
+}
+
+// evictOldestBind deletes the bind with the oldest time. The caller holds mu,
+// and the users map has at least one entry.
+func (c *callerLimiters) evictOldestBind() {
+	var oldestKey string
+	var oldest time.Time
+	first := true
+	for key, user := range c.users {
+		if first || user.bound.Before(oldest) {
+			oldestKey, oldest = key, user.bound
+			first = false
+		}
+	}
+	delete(c.users, oldestKey)
+}
+
+// get returns the limiter of the credential key, or the limiter of its user
+// after a bind. A new key gets a full bucket. At the bound, the limiter with
+// the oldest refill goes first.
+func (c *callerLimiters) get(credential string) *limiter {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := credential
+	if user, ok := c.users[credential]; ok {
+		key = user.key
+	}
 	if l, ok := c.limiters[key]; ok {
 		return l
 	}

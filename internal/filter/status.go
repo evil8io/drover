@@ -15,6 +15,7 @@ const (
 	reasonTooLarge      = "RequestEntityTooLarge"
 	reasonThrottled     = "TooManyRequests"
 	reasonForbidden     = "Forbidden"
+	reasonUnauthorized  = "Unauthorized"
 	reasonUnavailable   = "ServiceUnavailable"
 	reasonExpired       = "Expired"
 )
