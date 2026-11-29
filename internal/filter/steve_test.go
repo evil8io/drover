@@ -447,6 +447,33 @@ func TestAllowedSetFetchAnswers429WithoutAFreeSlot(t *testing.T) {
 	}
 }
 
+func TestNamespaceProject(t *testing.T) {
+	t.Parallel()
+	label := map[string]string{projectLabel: "p-1"}
+	for _, test := range []struct {
+		name        string
+		labels      map[string]string
+		annotations map[string]string
+		want        string
+	}{
+		{"label and annotation agree", label, map[string]string{projectLabel: "c-1:p-1"}, "p-1"},
+		{"the annotation has another project", label, map[string]string{projectLabel: "c-1:p-2"}, ""},
+		{"the annotation has another cluster", label, map[string]string{projectLabel: "c-2:p-1"}, ""},
+		{"the annotation has no cluster", label, map[string]string{projectLabel: "p-1"}, ""},
+		{"no annotation", label, nil, ""},
+		{"no label", nil, map[string]string{projectLabel: "c-1:p-1"}, ""},
+		{"an annotation key in another case", label, map[string]string{"field.cattle.io/projectid": "c-1:p-1"}, ""},
+		{"an empty project", map[string]string{projectLabel: ""}, map[string]string{projectLabel: "c-1:"}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if got := namespaceProject("c-1", test.labels, test.annotations); got != test.want {
+				t.Errorf("namespaceProject = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 // TestCallerLimitersStayBounded checks that more callers than the cache bound
 // leave that count of limiters per caller, and that the limiter with the
 // oldest refill goes first. Each fetch resolves the user of its token, so the

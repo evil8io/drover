@@ -2,6 +2,7 @@ package filter
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -88,6 +89,7 @@ type upstream struct {
 	requests          []recorded
 	projectLists      []recorded
 	projectNamespaces []steveNamespace
+	projectList       http.HandlerFunc
 }
 
 func newUpstream(t *testing.T, handler http.HandlerFunc) *upstream {
@@ -107,8 +109,12 @@ func newUpstream(t *testing.T, handler http.HandlerFunc) *upstream {
 			up.mu.Lock()
 			up.projectLists = append(up.projectLists, request)
 			namespaces := slices.Clone(up.projectNamespaces)
+			answer := up.projectList
 			up.mu.Unlock()
-			namespaceMetadataHandler(namespaces...)(w, r)
+			if answer == nil {
+				answer = namespaceMetadataHandler(namespaces...)
+			}
+			answer(w, r)
 			return
 		}
 		up.mu.Lock()
@@ -136,6 +142,15 @@ func (u *upstream) setProjectNamespaces(namespaces ...steveNamespace) {
 	u.projectNamespaces = namespaces
 }
 
+// setProjectList sets the handler that answers the privileged list of
+// completeProjects in place of the namespaces of setProjectNamespaces. A test
+// calls it before its first request.
+func (u *upstream) setProjectList(handler http.HandlerFunc) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.projectList = handler
+}
+
 // projectListRequests returns the recorded privileged lists of
 // completeProjects.
 func (u *upstream) projectListRequests() []recorded {
@@ -145,16 +160,12 @@ func (u *upstream) projectListRequests() []recorded {
 }
 
 // namespaceMetadataHandler answers a PartialObjectMetadataList of the
-// namespaces, with their project labels.
+// namespaces, with their project labels and annotations.
 func namespaceMetadataHandler(namespaces ...steveNamespace) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		items := make([]string, 0, len(namespaces))
 		for _, ns := range namespaces {
-			labels := ""
-			if ns.project != "" {
-				labels = fmt.Sprintf(`,"labels":{%q:%q}`, projectLabel, ns.project)
-			}
-			items = append(items, fmt.Sprintf(`{"kind":"PartialObjectMetadata","apiVersion":"meta.k8s.io/v1","metadata":{"name":%q%s}}`, ns.name, labels))
+			items = append(items, fmt.Sprintf(`{"kind":"PartialObjectMetadata","apiVersion":"meta.k8s.io/v1","metadata":{"name":%q%s}}`, ns.name, ns.projectMetadata()))
 		}
 		w.Header().Set("Content-Type", jsonContentType)
 		_, _ = io.WriteString(w, fmt.Sprintf(`{"kind":"PartialObjectMetadataList","apiVersion":"meta.k8s.io/v1","metadata":{},"items":[%s]}`,
@@ -554,24 +565,32 @@ func steveHandler(names ...string) http.HandlerFunc {
 }
 
 // steveNamespace is one namespace item of steveLabeledHandler, with its
-// project label. An empty project omits the label.
+// project label and its project annotation in the test cluster c-1. The
+// annotation has the project annotated, or project when annotated is empty.
+// An empty project omits the label and the annotation.
 type steveNamespace struct {
-	name    string
-	project string
+	name      string
+	project   string
+	annotated string
+}
+
+// projectMetadata returns the labels and the annotations of the namespace as
+// JSON members of its metadata, with a comma before them.
+func (ns steveNamespace) projectMetadata() string {
+	if ns.project == "" {
+		return ""
+	}
+	annotated := cmp.Or(ns.annotated, ns.project)
+	return fmt.Sprintf(`,"labels":{%q:%q},"annotations":{%q:%q}`, projectLabel, ns.project, projectLabel, "c-1:"+annotated)
 }
 
 // steveLabeledHandler answers a Steve namespace collection whose items have
-// the given project labels.
+// the given project labels and annotations.
 func steveLabeledHandler(namespaces ...steveNamespace) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		items := make([]string, 0, len(namespaces))
 		for _, ns := range namespaces {
-			if ns.project == "" {
-				items = append(items, fmt.Sprintf(`{"id":%q,"type":"namespace","metadata":{"name":%q}}`, ns.name, ns.name))
-				continue
-			}
-			items = append(items, fmt.Sprintf(`{"id":%q,"type":"namespace","metadata":{"name":%q,"labels":{%q:%q}}}`,
-				ns.name, ns.name, projectLabel, ns.project))
+			items = append(items, fmt.Sprintf(`{"id":%q,"type":"namespace","metadata":{"name":%q%s}}`, ns.name, ns.name, ns.projectMetadata()))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, fmt.Sprintf(`{"type":"collection","resourceType":"namespace","count":%d,"continue":"","data":[%s]}`,

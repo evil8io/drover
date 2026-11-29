@@ -265,7 +265,7 @@ func TestWatchAllowsProjectMember(t *testing.T) {
 		func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, `{"type":"ADDED","object":{"metadata":{"name":"z","labels":{"field.cattle.io/projectId":"p-1"}}}}`+"\n")
+			_, _ = io.WriteString(w, namespaceLine(watchAdded, "z", "p-1"))
 		},
 	))
 
@@ -273,9 +273,75 @@ func TestWatchAllowsProjectMember(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	want := `{"type":"ADDED","object":{"metadata":{"name":"z","labels":{"field.cattle.io/projectId":"p-1"}}}}` + "\n"
+	want := namespaceLine(watchAdded, "z", "p-1")
 	if string(body) != want {
 		t.Errorf("body = %q, want %q", body, want)
+	}
+}
+
+// projectEvent returns an ADDED event of the namespace name with the project
+// label p-v and the project annotation annotation. An empty annotation omits
+// the annotation.
+func projectEvent(name, annotation string) string {
+	annotations := ""
+	if annotation != "" {
+		annotations = `,"annotations":{"` + projectLabel + `":"` + annotation + `"}`
+	}
+	return `{"type":"ADDED","object":{"metadata":{"name":"` + name + `","labels":{"` + projectLabel + `":"p-v"}` + annotations + `}}}` + "\n"
+}
+
+// TestWatchDropsAnEventWhoseProjectAnnotationDisagreesWithItsLabel checks that
+// the event filter passes the event of a namespace of a complete project of
+// the caller only when the project annotation of the namespace, with the id
+// of the cluster, has the project of its label. A member of another project
+// can set the label of its own namespace to the project of the caller.
+func TestWatchDropsAnEventWhoseProjectAnnotationDisagreesWithItsLabel(t *testing.T) {
+	t.Parallel()
+	allowed := projectEvent("v-2", "c-1:p-v")
+	h := newHarness(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "v-1", project: "p-v"}),
+		projectsHandler("p-v"),
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", jsonContentType)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, projectEvent("other-project", "c-1:p-a")+projectEvent("other-cluster", "c-2:p-v")+
+				projectEvent("no-annotation", "")+allowed)
+		},
+	))
+	h.upstream.setProjectNamespaces(steveNamespace{name: "v-1", project: "p-v"})
+
+	resp, body := h.do(t, h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if string(body) != allowed {
+		t.Errorf("body = %q, want only the event of the namespace of p-v %q", body, allowed)
+	}
+}
+
+// TestWatchKeepsTheProjectSelectorWhenANamespaceOfAnotherProjectHasItsLabel
+// checks that a namespace with the label of p-v, and the annotation of
+// another project, does not make p-v incomplete. The watch of a member of p-v
+// thus keeps its project selector, and the event filter drops the events of
+// that namespace.
+func TestWatchKeepsTheProjectSelectorWhenANamespaceOfAnotherProjectHasItsLabel(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "v-1", project: "p-v"}),
+		projectsHandler("p-v"),
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", jsonContentType)
+			w.WriteHeader(http.StatusOK)
+		},
+	))
+	h.upstream.setProjectNamespaces(steveNamespace{name: "v-1", project: "p-v"}, steveNamespace{name: "other", project: "p-v", annotated: "p-a"})
+
+	resp, _ := h.do(t, h.request(t, http.MethodGet, listPath+"?watch=true", nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got, want := h.upstream.privileged(t).query.Get("labelSelector"), projectLabel+" in (p-v)"; got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
 	}
 }
 
@@ -300,7 +366,7 @@ func TestWatchPassesBookmark(t *testing.T) {
 // filteredOnEveryTransport runs events through the event filter of a chunked
 // watch and of an upgraded watch, with allow. It returns the events that reach
 // the client on each transport, each with the newline of the stream.
-func filteredOnEveryTransport(t *testing.T, allow func(string, map[string]string) bool, events ...string) map[string][]string {
+func filteredOnEveryTransport(t *testing.T, allow namespaceFilter, events ...string) map[string][]string {
 	t.Helper()
 	stream := []byte(strings.Join(events, "\n") + "\n")
 
@@ -325,7 +391,7 @@ func filteredOnEveryTransport(t *testing.T, allow func(string, map[string]string
 
 // wantFiltered checks that exactly want, in order, reach the client of each
 // transport when the upstream sends events.
-func wantFiltered(t *testing.T, allow func(string, map[string]string) bool, events, want []string) {
+func wantFiltered(t *testing.T, allow namespaceFilter, events, want []string) {
 	t.Helper()
 	lines := make([]string, 0, len(want))
 	for _, event := range want {
@@ -430,7 +496,7 @@ func TestWatchAllowsTableRowWithProjectLabel(t *testing.T) {
 	t.Parallel()
 	event := `{"type":"ADDED","object":{"kind":"Table","apiVersion":"meta.k8s.io/v1","metadata":{"resourceVersion":"1"},` +
 		`"rows":[{"cells":["z","Active","1h"],"object":{"kind":"PartialObjectMetadata","apiVersion":"meta.k8s.io/v1",` +
-		`"metadata":{"name":"z","labels":{"field.cattle.io/projectId":"p-1"}}}}]}}` + "\n"
+		`"metadata":{"name":"z","labels":{"field.cattle.io/projectId":"p-1"},"annotations":{"field.cattle.io/projectId":"c-1:p-1"}}}}]}}` + "\n"
 	h := newHarness(t, listUpstreamWithProjects(
 		steveLabeledHandler(steveNamespace{name: "a"}, steveNamespace{name: "b", project: "p-1"}),
 		projectsHandler("p-1"),
@@ -904,14 +970,11 @@ func waitFor(condition func() bool) bool {
 const matchNothing = "kubernetes.io/metadata.name,!kubernetes.io/metadata.name"
 
 // namespaceLine returns the watch event of type for the namespace, with its
-// project label when project is not empty, and with the newline of the
-// stream.
+// project label and its project annotation when project is not empty, and
+// with the newline of the stream.
 func namespaceLine(eventType, name, project string) string {
-	labels := ""
-	if project != "" {
-		labels = `,"labels":{"` + projectLabel + `":"` + project + `"}`
-	}
-	return `{"type":"` + eventType + `","object":{"metadata":{"name":"` + name + `"` + labels + `}}}` + "\n"
+	return `{"type":"` + eventType + `","object":{"metadata":{"name":"` + name + `"` +
+		steveNamespace{name: name, project: project}.projectMetadata() + `}}}` + "\n"
 }
 
 // deletedLine returns the DELETED event that the service writes for a

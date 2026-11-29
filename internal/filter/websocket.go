@@ -104,7 +104,7 @@ func (u *upgradedWatch) Close() error {
 // registry then has no stream, and slot stays with the caller. The stream
 // ends at once, with a close frame and no event, when the answer names a
 // websocket extension.
-func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(name string, labels map[string]string) bool, logger *slog.Logger, registry *watchRegistry, slot *watchSlot, metrics *metrics, cluster string) (*watchRelay, error) {
+func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow namespaceFilter, logger *slog.Logger, registry *watchRegistry, slot *watchSlot, metrics *metrics, cluster string) (*watchRelay, error) {
 	upstream, ok := resp.Body.(io.ReadWriteCloser)
 	if !ok {
 		return nil, fmt.Errorf("the upgraded watch has a read-only body of type %T", resp.Body)
@@ -214,7 +214,7 @@ type frameFilter struct {
 	src     *bufio.Reader
 	dst     io.Writer
 	base64  bool
-	allow   func(name string, labels map[string]string) bool
+	allow   namespaceFilter
 	logger  *slog.Logger
 	metrics *metrics
 	cluster string

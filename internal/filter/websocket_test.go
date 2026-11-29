@@ -133,8 +133,8 @@ func eventLine(name string) []byte {
 }
 
 // allowNames returns an allow function that accepts the given names only.
-func allowNames(names ...string) func(string, map[string]string) bool {
-	return func(name string, _ map[string]string) bool {
+func allowNames(names ...string) namespaceFilter {
+	return func(name string, _, _ map[string]string) bool {
 		for _, allowed := range names {
 			if name == allowed {
 				return true
@@ -208,28 +208,28 @@ type upgradeHarness struct {
 	registry *watchRegistry
 }
 
-func newUpgradeHarness(t *testing.T, source io.Reader, allow func(string, map[string]string) bool, m *metrics, subprotocol string) *upgradeHarness {
+func newUpgradeHarness(t *testing.T, source io.Reader, allow namespaceFilter, m *metrics, subprotocol string) *upgradeHarness {
 	t.Helper()
 	return newUpgradeHarnessWith(t, source, allow, m, subprotocol, "")
 }
 
 // newUpgradeHarnessWith is newUpgradeHarness with the websocket extensions of
 // the 101 answer.
-func newUpgradeHarnessWith(t *testing.T, source io.Reader, allow func(string, map[string]string) bool, m *metrics, subprotocol, extensions string) *upgradeHarness {
+func newUpgradeHarnessWith(t *testing.T, source io.Reader, allow namespaceFilter, m *metrics, subprotocol, extensions string) *upgradeHarness {
 	t.Helper()
 	return startUpgradeHarness(t, source, allow, m, subprotocol, extensions, testLogger())
 }
 
 // newLoggedUpgradeHarness is newUpgradeHarness with a logger that writes to
 // the returned buffer at the debug level.
-func newLoggedUpgradeHarness(t *testing.T, source io.Reader, allow func(string, map[string]string) bool, subprotocol string) (*upgradeHarness, *syncBuffer) {
+func newLoggedUpgradeHarness(t *testing.T, source io.Reader, allow namespaceFilter, subprotocol string) (*upgradeHarness, *syncBuffer) {
 	t.Helper()
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	return startUpgradeHarness(t, source, allow, testMetrics(t), subprotocol, "", logger), logs
 }
 
-func startUpgradeHarness(t *testing.T, source io.Reader, allow func(string, map[string]string) bool, m *metrics, subprotocol, extensions string, logger *slog.Logger) *upgradeHarness {
+func startUpgradeHarness(t *testing.T, source io.Reader, allow namespaceFilter, m *metrics, subprotocol, extensions string, logger *slog.Logger) *upgradeHarness {
 	t.Helper()
 	upstream := &fakeUpgrade{source: source, done: make(chan struct{})}
 	resp := &http.Response{

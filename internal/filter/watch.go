@@ -30,35 +30,43 @@ const (
 // watchEvent is the part of a watch event that the filter reads. The filter
 // re-emits the raw bytes of a passed event, not a re-encoding of this struct.
 // A table event has kind Table, and one row per object. Any other event has
-// its name and its labels directly under the object.
+// its name, its labels, and its annotations directly under the object.
 type watchEvent struct {
 	Type   string `json:"type"`
 	Object struct {
-		Kind     string `json:"kind"`
-		Metadata struct {
-			Name   string            `json:"name"`
-			Labels map[string]string `json:"labels"`
-		} `json:"metadata"`
-		Rows []struct {
+		Kind     string         `json:"kind"`
+		Metadata objectMetadata `json:"metadata"`
+		Rows     []struct {
 			Object struct {
-				Metadata struct {
-					Name   string            `json:"name"`
-					Labels map[string]string `json:"labels"`
-				} `json:"metadata"`
+				Metadata objectMetadata `json:"metadata"`
 			} `json:"object"`
 		} `json:"rows"`
 	} `json:"object"`
 }
 
+// objectMetadata is the part of the metadata of an object that the event
+// filter reads.
+type objectMetadata struct {
+	Name        string            `json:"name"`
+	Labels      map[string]string `json:"labels"`
+	Annotations map[string]string `json:"annotations"`
+}
+
+// namespaceFilter reports whether the caller may see the namespace with the
+// name, the labels, and the annotations of an event.
+type namespaceFilter func(name string, labels, annotations map[string]string) bool
+
 // eventAllowed reports whether allow accepts every row of a table event, or
 // the object of any other event. A table event with no row passes, because no
 // name reaches the caller.
-func eventAllowed(event watchEvent, allow func(name string, labels map[string]string) bool) bool {
+func eventAllowed(event watchEvent, allow namespaceFilter) bool {
 	if event.Object.Kind != tableKind {
-		return allow(event.Object.Metadata.Name, event.Object.Metadata.Labels)
+		metadata := event.Object.Metadata
+		return allow(metadata.Name, metadata.Labels, metadata.Annotations)
 	}
 	for _, row := range event.Object.Rows {
-		if !allow(row.Object.Metadata.Name, row.Object.Metadata.Labels) {
+		metadata := row.Object.Metadata
+		if !allow(metadata.Name, metadata.Labels, metadata.Annotations) {
 			return false
 		}
 	}
@@ -70,7 +78,7 @@ func eventAllowed(event watchEvent, allow func(name string, labels map[string]st
 // needs the Status of the upstream, for example the 410 that asks for a new
 // list. An event of an unknown type and a value that does not decode are
 // dropped, because the filter cannot check what they contain.
-func filterEvent(raw json.RawMessage, allow func(name string, labels map[string]string) bool) (watchEvent, bool) {
+func filterEvent(raw json.RawMessage, allow namespaceFilter) (watchEvent, bool) {
 	var event watchEvent
 	if json.Unmarshal(raw, &event) != nil {
 		return event, false
@@ -79,8 +87,8 @@ func filterEvent(raw json.RawMessage, allow func(name string, labels map[string]
 	case watchAdded, watchModified, watchDeleted:
 		return event, eventAllowed(event, allow)
 	case watchBookmark:
-		return event, eventAllowed(event, func(name string, labels map[string]string) bool {
-			return name == "" || allow(name, labels)
+		return event, eventAllowed(event, func(name string, labels, annotations map[string]string) bool {
+			return name == "" || allow(name, labels, annotations)
 		})
 	case watchError:
 		return event, event.Object.Kind == statusKind
@@ -428,7 +436,7 @@ func (r *watchRelay) swap(resp *http.Response) error {
 // reader closed it or the registry ended it. It raises
 // drover.filter.watches.open while the stream is open, and counts a dropped
 // event on cluster in drover.filter.events.dropped.
-func filterWatchBody(ctx context.Context, upstream io.ReadCloser, allow func(name string, labels map[string]string) bool, logger *slog.Logger, registry *watchRegistry, slot *watchSlot, metrics *metrics, cluster string) (io.ReadCloser, *watchRelay) {
+func filterWatchBody(ctx context.Context, upstream io.ReadCloser, allow namespaceFilter, logger *slog.Logger, registry *watchRegistry, slot *watchSlot, metrics *metrics, cluster string) (io.ReadCloser, *watchRelay) {
 	reader, writer := io.Pipe()
 	relay := &watchRelay{writer: writer, chunked: newUpstreamHolder(upstream)}
 	registry.add(writer, false, slot, nil, relay.chunked.finish)

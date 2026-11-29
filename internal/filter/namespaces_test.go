@@ -396,6 +396,92 @@ func TestListProjectSelectorOnACompleteProject(t *testing.T) {
 	}
 }
 
+// TestListNameSelectorWhenANamespaceOfAnotherProjectHasTheProjectLabel checks
+// that the list of a member of p-v gets the name selector when a namespace
+// of another project has the label of p-v. The project selector would match
+// that namespace.
+func TestListNameSelectorWhenANamespaceOfAnotherProjectHasTheProjectLabel(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, listUpstreamWithProjects(
+		steveLabeledHandler(steveNamespace{name: "v-1", project: "p-v"}),
+		projectsHandler("p-v"),
+		namespaceListHandler,
+	))
+	h.upstream.setProjectNamespaces(steveNamespace{name: "v-1", project: "p-v"}, steveNamespace{name: "other", project: "p-v", annotated: "p-a"})
+
+	resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got, want := h.upstream.privileged(t).query.Get("labelSelector"), nameLabel+" in (v-1)"; got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
+	}
+}
+
+// TestListNameSelectorOnANamespaceWhoseLabelDisagreesWithItsAnnotation checks
+// that an allowed namespace with the label of p-1, and the annotation of p-2,
+// counts as a namespace outside the projects of the caller.
+func TestListNameSelectorOnANamespaceWhoseLabelDisagreesWithItsAnnotation(t *testing.T) {
+	t.Parallel()
+	a := steveNamespace{name: "a", project: "p-1", annotated: "p-2"}
+	h := newHarness(t, listUpstreamWithProjects(steveLabeledHandler(a), projectsHandler("p-1", "p-2"), namespaceListHandler))
+	h.upstream.setProjectNamespaces(a)
+
+	resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got, want := h.upstream.privileged(t).query.Get("labelSelector"), nameLabel+" in (a)"; got != want {
+		t.Errorf("labelSelector = %q, want %q", got, want)
+	}
+}
+
+// TestListNameSelectorWhenAProjectPageIsTooLarge checks that a privileged
+// list of the candidate projects above a size limit gives the name selector,
+// not a failed fetch. A member of another project can put the label of p-v
+// on many namespaces with large metadata.
+func TestListNameSelectorWhenAProjectPageIsTooLarge(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name  string
+		count int
+		size  int
+		text  string
+	}{
+		{"an item above the item limit", 1, maxSteveBody, "an item is larger than"},
+		{"a page above the page limit", maxStevePage/(maxSteveBody/2) + 1, maxSteveBody / 2, "a page is larger than"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t, listUpstreamWithProjects(
+				steveLabeledHandler(steveNamespace{name: "v-1", project: "p-v"}),
+				projectsHandler("p-v"),
+				namespaceListHandler,
+			))
+			h.upstream.setProjectList(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", jsonContentType)
+				note := strings.Repeat("x", test.size)
+				_, _ = io.WriteString(w, `{"kind":"PartialObjectMetadataList","apiVersion":"meta.k8s.io/v1","metadata":{},"items":[`+
+					`{"metadata":{"name":"v-1"`+steveNamespace{name: "v-1", project: "p-v"}.projectMetadata()+`}}`)
+				for i := range test.count {
+					_, _ = fmt.Fprintf(w, `,{"metadata":{"name":"other-%d","labels":{%q:"p-v"},"annotations":{%q:"c-1:p-a","note":%q}}}`,
+						i, projectLabel, projectLabel, note)
+				}
+				_, _ = io.WriteString(w, `]}`)
+			})
+
+			resp, _ := h.do(t, h.request(t, http.MethodGet, listPath, nil, callerHeader()))
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if got, want := h.upstream.privileged(t).query.Get("labelSelector"), nameLabel+" in (v-1)"; got != want {
+				t.Errorf("labelSelector = %q, want %q", got, want)
+			}
+			wantLog(t, h, "the namespace list of the projects of the caller is too large", "cluster=c-1", test.text)
+		})
+	}
+}
+
 // TestWatchDropsAnotherNamespaceOfAPartialProject is
 // TestListNameSelectorOnAPartialProject for a watch: the privileged watch
 // gets no selector, and the event filter drops the event of team-b.

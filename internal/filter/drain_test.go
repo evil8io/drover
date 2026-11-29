@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func allowAll(string, map[string]string) bool { return true }
+func allowAll(string, map[string]string, map[string]string) bool { return true }
 
 func TestReadyzBeforeAndAfterDrain(t *testing.T) {
 	t.Parallel()

@@ -117,8 +117,8 @@ func (s *Service) roundTripNamespaces(req *http.Request, cluster string) (*http.
 	if watch {
 		// Only the relay goroutine of the stream calls allow.
 		last := set
-		allow := func(name string, labels map[string]string) bool {
-			return s.allowedNamespace(req.Context(), cluster, req.Header, &last, name, labels)
+		allow := func(name string, labels, annotations map[string]string) bool {
+			return s.allowedNamespace(req.Context(), cluster, req.Header, &last, name, labels, annotations)
 		}
 		var relay *watchRelay
 		switch filtered.StatusCode {
@@ -170,13 +170,14 @@ func filterJSONAccept(accept string) string {
 }
 
 // namespaceSelector picks the label selector for the privileged list.
-// A namespace with the project label of a project in set.projects is a
-// namespace the caller may list. The watch path applies that same rule per
-// event. The project selector is therefore equivalent to the name selector
-// when set.extras is empty. Unlike the name selector, it also stays the same
-// across the pages of one chunked list.
+// A namespace of a project in set.projects is a namespace the caller may
+// list. The watch path applies that same rule per event. The project selector
+// is therefore equivalent to the name selector when set.extras is empty, and
+// when no namespace of another project has the label of a project in
+// set.projects. Unlike the name selector, it also stays the same across the
+// pages of one chunked list.
 func namespaceSelector(caller string, set allowedSet) string {
-	if len(set.projects) > 0 && len(set.extras) == 0 {
+	if len(set.projects) > 0 && len(set.extras) == 0 && !set.mislabeled {
 		return mergeProjectSelector(caller, set.projects)
 	}
 	return mergeSelector(caller, set.names)

@@ -55,7 +55,9 @@ const (
 
 	projectsPath = "/v3/projects"
 	// projectLabel is the label of Rancher on a namespace of a project. Its
-	// value is the part of the project id after the colon.
+	// value is the part of the project id after the colon. Rancher also puts
+	// an annotation with the same key and the full project id on the
+	// namespace.
 	projectLabel = "field.cattle.io/projectId"
 	// sessionCookie is the cookie that Rancher reads when the first
 	// Authorization value is blank or absent.
@@ -76,9 +78,35 @@ const (
 type steveItem struct {
 	ID       string `json:"id"`
 	Metadata struct {
-		Name   string            `json:"name"`
-		Labels map[string]string `json:"labels"`
+		Name        string            `json:"name"`
+		Labels      map[string]string `json:"labels"`
+		Annotations map[string]string `json:"annotations"`
 	} `json:"metadata"`
+}
+
+// namespaceProject returns the project of a namespace of cluster: the part of
+// its project annotation after the cluster id, when its project label has
+// that same part. It returns the empty string in every other case. A project
+// member can change the project label of its namespace, so the label alone
+// does not decide the project. The label must still agree, because the
+// project selector of a privileged list or watch matches the label.
+func namespaceProject(cluster string, labels, annotations map[string]string) string {
+	project := annotatedProject(cluster, annotations)
+	if project == "" || labels[projectLabel] != project {
+		return ""
+	}
+	return project
+}
+
+// annotatedProject returns the part of the project annotation after the
+// cluster id, or the empty string when the annotation is absent or has
+// another cluster id.
+func annotatedProject(cluster string, annotations map[string]string) string {
+	project, ok := strings.CutPrefix(annotations[projectLabel], cluster+":")
+	if !ok {
+		return ""
+	}
+	return project
 }
 
 // errPageTooLarge and errItemTooLarge mark a page of a list above
@@ -197,27 +225,31 @@ func wantDelim(decoder *json.Decoder, delim json.Delim) error {
 // the caller may list. It also has the ids of the visible projects whose
 // namespaces are all among those names. Rancher grants project visibility
 // and namespace access as two separate rights, so a project with a namespace
-// outside them is left out. extras is the subset of names whose project
-// label is not one of these project ids. user is the Rancher user id of the
-// caller, from a SelfSubjectReview, or the subject of a ServiceAccount token,
-// or empty when the lookup failed. denied marks the set of a ServiceAccount
+// outside them is left out. extras is the subset of names whose project, as
+// namespaceProject gives it, is not one of these project ids. mislabeled
+// marks a namespace with the project label of one of these projects, whose
+// annotation has another project. user is the Rancher user id of the caller,
+// from a SelfSubjectReview, or the subject of a ServiceAccount token, or
+// empty when the lookup failed. denied marks the set of a ServiceAccount
 // caller whose rules name no namespace. The cache keeps it for one TTL, so a
 // caller that Kubernetes denies costs one review per TTL, not one per request.
 type allowedSet struct {
-	names    []string
-	projects []string
-	extras   []string
-	user     string
-	denied   bool
+	names      []string
+	projects   []string
+	extras     []string
+	mislabeled bool
+	user       string
+	denied     bool
 }
 
 // allowedNamespace reports whether the caller may see the namespace: its name
-// is in the cached name set, or its project label matches one of the cached
-// project ids of the caller. A cache error or a denial answers false. A 429 of
-// a fetch rate limit takes last, the set of the last answer, so an open stream
-// does not drop the events of the caller while another caller empties the
-// shared limit. allowedNamespace keeps each new set in last.
-func (s *Service) allowedNamespace(ctx context.Context, cluster string, header http.Header, last *allowedSet, name string, labels map[string]string) bool {
+// is in the cached name set, or its project, as namespaceProject gives it, is
+// one of the cached project ids of the caller. A cache error or a denial
+// answers false. A 429 of a fetch rate limit takes last, the set of the last
+// answer, so an open stream does not drop the events of the caller while
+// another caller empties the shared limit. allowedNamespace keeps each new
+// set in last.
+func (s *Service) allowedNamespace(ctx context.Context, cluster string, header http.Header, last *allowedSet, name string, labels, annotations map[string]string) bool {
 	set, denied, err := s.allowed(ctx, cluster, header)
 	switch {
 	case err != nil:
@@ -235,7 +267,7 @@ func (s *Service) allowedNamespace(ctx context.Context, cluster string, header h
 	if slices.Contains(set.names, name) {
 		return true
 	}
-	project := labels[projectLabel]
+	project := namespaceProject(cluster, labels, annotations)
 	return project != "" && slices.Contains(set.projects, project)
 }
 
@@ -402,7 +434,7 @@ func (s *Service) fetchAllowed(ctx context.Context, cluster, auth, cookie string
 	if denied != nil || err != nil {
 		return allowedSet{}, denied, err
 	}
-	projects, err := s.completeProjects(ctx, cluster, names, allowedProjects(names, projectOf, visible))
+	projects, mislabeled, err := s.completeProjects(ctx, cluster, names, allowedProjects(names, projectOf, visible))
 	if err != nil {
 		return allowedSet{}, nil, err
 	}
@@ -410,16 +442,17 @@ func (s *Service) fetchAllowed(ctx context.Context, cluster, auth, cookie string
 	user := s.fetchCallerName(ctx, cluster, auth, cookie)
 
 	return allowedSet{
-		names:    names,
-		projects: projects,
-		extras:   extraNames(names, projectOf, projects),
-		user:     user,
+		names:      names,
+		projects:   projects,
+		extras:     extraNames(names, projectOf, projects),
+		mislabeled: mislabeled,
+		user:       user,
 	}, nil, nil
 }
 
 // allowedProjects returns the projects in visible that contain a namespace
-// from names, by the project label in projectOf. The result is sorted with
-// no duplicates.
+// from names, by the project in projectOf. The result is sorted with no
+// duplicates.
 func allowedProjects(names []string, projectOf map[string]string, visible []string) []string {
 	set := make(map[string]struct{})
 	for _, name := range names {
@@ -435,22 +468,28 @@ func allowedProjects(names []string, projectOf map[string]string, visible []stri
 // completeProjects reads.
 type namespaceMetadata struct {
 	Metadata struct {
-		Name   string            `json:"name"`
-		Labels map[string]string `json:"labels"`
+		Name        string            `json:"name"`
+		Labels      map[string]string `json:"labels"`
+		Annotations map[string]string `json:"annotations"`
 	} `json:"metadata"`
 }
 
 // completeProjects returns the projects of candidates whose namespaces are
 // all in names, which is sorted. It lists the namespaces under the project
 // label of the candidates with the service token, because the caller can have
-// a right on some namespaces of a visible project only.
-func (s *Service) completeProjects(ctx context.Context, cluster string, names, candidates []string) ([]string, error) {
+// a right on some namespaces of a visible project only. The project of a
+// listed namespace is the project of its annotation, because a project member
+// can set the label of its namespace to another project. mislabeled reports a
+// listed namespace whose annotation has another project than its label. A
+// page above a size limit gives no complete project, so the caller gets the
+// name selector in place of a failed fetch.
+func (s *Service) completeProjects(ctx context.Context, cluster string, names, candidates []string) (projects []string, mislabeled bool, err error) {
 	if len(candidates) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	token, err := rancherclient.ReadToken(s.tokenFile)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	partial := make(map[string]struct{})
 	next := ""
@@ -467,19 +506,19 @@ func (s *Service) completeProjects(ctx context.Context, cluster string, names, c
 		target.RawQuery = query.Encode()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Accept", metadataAccept)
 
 		resp, err := s.base.RoundTrip(req)
 		if err != nil {
-			return nil, fmt.Errorf("project namespace list request failed: %w", err)
+			return nil, false, fmt.Errorf("project namespace list request failed: %w", err)
 		}
 		if resp.StatusCode != http.StatusOK {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBody))
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("project namespace list request returned %s", resp.Status)
+			return nil, false, fmt.Errorf("project namespace list request returned %s", resp.Status)
 		}
 		var metadata struct {
 			Continue string `json:"continue"`
@@ -490,29 +529,36 @@ func (s *Service) completeProjects(ctx context.Context, cluster string, names, c
 			if err := decoder.Decode(&item); err != nil {
 				return err
 			}
-			if _, found := slices.BinarySearch(names, item.Metadata.Name); !found {
-				partial[item.Metadata.Labels[projectLabel]] = struct{}{}
+			project := annotatedProject(cluster, item.Metadata.Annotations)
+			if project != item.Metadata.Labels[projectLabel] {
+				mislabeled = true
+			}
+			if _, found := slices.BinarySearch(names, item.Metadata.Name); !found && project != "" {
+				partial[project] = struct{}{}
 			}
 			return nil
 		})
 		_ = resp.Body.Close()
-		if decodeErr != nil {
-			return nil, fmt.Errorf("project namespace list response: %w", decodeErr)
-		}
-		if metadata.Continue == "" {
+		switch {
+		case errors.Is(decodeErr, errPageTooLarge), errors.Is(decodeErr, errItemTooLarge):
+			s.logger.WarnContext(ctx, "the namespace list of the projects of the caller is too large, so the caller gets the name selector",
+				"cluster", cluster, "error", decodeErr.Error())
+			return nil, false, nil
+		case decodeErr != nil:
+			return nil, false, fmt.Errorf("project namespace list response: %w", decodeErr)
+		case metadata.Continue == "":
 			return slices.DeleteFunc(slices.Clone(candidates), func(project string) bool {
 				_, ok := partial[project]
 				return ok
-			}), nil
+			}), mislabeled, nil
 		}
 		next = metadata.Continue
 	}
-	return nil, fmt.Errorf("project namespace list has more than %d pages", maxStevePages)
+	return nil, false, fmt.Errorf("project namespace list has more than %d pages", maxStevePages)
 }
 
-// extraNames returns the names among names whose project label, from
-// projectOf, is not one of projects. A name with no project label counts as
-// outside.
+// extraNames returns the names among names whose project, from projectOf, is
+// not one of projects. A name without a project counts as outside.
 func extraNames(names []string, projectOf map[string]string, projects []string) []string {
 	var extras []string
 	for _, name := range names {
@@ -525,7 +571,7 @@ func extraNames(names []string, projectOf map[string]string, projects []string) 
 }
 
 // fetchNamespaceNames reads the namespace names of the caller, and the
-// project label of each name that has one.
+// project of each name that has one, as namespaceProject gives it.
 func (s *Service) fetchNamespaceNames(ctx context.Context, cluster, auth, cookie string) ([]string, map[string]string, *http.Response, error) {
 	names := make(map[string]struct{})
 	projectOf := make(map[string]string)
@@ -589,7 +635,7 @@ func (s *Service) fetchNamespaceNames(ctx context.Context, cluster, auth, cookie
 				return nil
 			}
 			names[name] = struct{}{}
-			if project := item.Metadata.Labels[projectLabel]; project != "" {
+			if project := namespaceProject(cluster, item.Metadata.Labels, item.Metadata.Annotations); project != "" {
 				projectOf[name] = project
 			}
 			if len(names) > maxAllowedNames {
