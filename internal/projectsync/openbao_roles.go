@@ -169,6 +169,18 @@ func (w *openbaoWriter) keepVerified(cluster string, wanted map[string]bool) {
 	}
 }
 
+// forget drops the entries of the object keys of cluster, after a delete of
+// the object. Another writer can take the name next, and the service must
+// not treat that object as its own.
+func (w *openbaoWriter) forget(cluster string, keys ...string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, key := range keys {
+		delete(w.verified[cluster], key)
+		delete(w.credentials[cluster], key)
+	}
+}
+
 // claim reports whether the service may write the object key of cluster,
 // which a read found with another text. own is true when the text is a text
 // of the service. An object that the service read or wrote before in this
@@ -331,6 +343,18 @@ func (s *Syncer) openbaoObjectFailure(ctx context.Context, cluster, kind, verb, 
 // It returns the count of errors.
 func (s *Syncer) keepOpenBaoCluster(ctx context.Context, token, cluster string, target openbaoTarget, known map[string]project, policies map[string]bool, due bool, ca string) int {
 	w := s.openbao
+	// The run forgets the objects of the other projects before its first
+	// request. After an early end, an entry of an object that another writer
+	// can take next would stay.
+	wanted := map[string]bool{openbaoConfigKey: true}
+	for _, project := range target.tenants {
+		for _, role := range accountRoles {
+			wanted[roleKey(roleName(project, role))] = true
+			wanted[policyKey(w.policyName(cluster, project, role))] = true
+		}
+	}
+	w.keepVerified(cluster, wanted)
+
 	created, err := w.ensureMount(ctx, cluster)
 	if err != nil {
 		s.openbaoObjectFailure(ctx, cluster, "mount", "request", w.mount(cluster), err)
@@ -350,13 +374,9 @@ func (s *Syncer) keepOpenBaoCluster(ctx context.Context, token, cluster string, 
 		errs++
 		s.openbaoObjectFailure(ctx, cluster, "role", "list request", w.mount(cluster), err)
 	}
-	wanted := make(map[string]bool)
 	for _, project := range target.tenants {
 		for _, role := range accountRoles {
-			name := roleName(project, role)
-			wanted[roleKey(name)] = true
-			policy := w.policyName(cluster, project, role)
-			wanted[policyKey(policy)] = true
+			name, policy := roleName(project, role), w.policyName(cluster, project, role)
 			var roleErr, policyErr error
 			if listed {
 				if roleErr = s.keepRole(ctx, cluster, project, role, slices.Contains(roles, name)); roleErr != nil {
@@ -386,8 +406,6 @@ func (s *Syncer) keepOpenBaoCluster(ctx context.Context, token, cluster string, 
 	if listed && policies != nil {
 		errs += s.dropGoneCredentials(ctx, token, cluster, roles, known, policies)
 	}
-	wanted[openbaoConfigKey] = true
-	w.keepVerified(cluster, wanted)
 
 	if created {
 		due = true
@@ -536,6 +554,7 @@ func (s *Syncer) dropGoneCredentials(ctx context.Context, token, cluster string,
 			s.openbaoObjectFailure(ctx, cluster, "role", "delete", name, err)
 			continue
 		}
+		w.forget(cluster, roleKey(name), policyKey(policy))
 		s.openbaoChanged(ctx, cluster, "role", "delete", name)
 	}
 	return errs
@@ -646,6 +665,7 @@ func (s *Syncer) deletePolicy(ctx context.Context, cluster, name string) bool {
 		s.openbaoObjectFailure(ctx, cluster, "policy", "delete", name, err)
 		return false
 	}
+	s.openbao.forget(cluster, policyKey(name))
 	s.openbaoChanged(ctx, cluster, "policy", "delete", name)
 	return true
 }

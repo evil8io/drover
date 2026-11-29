@@ -2,6 +2,7 @@ package projectsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -1120,6 +1121,108 @@ func TestReconcileUpdatesTheRoleAndPolicyOfAnEarlierRelease(t *testing.T) {
 	assertCredentials(t, setup.bao, "p-alpha")
 	if logs := setup.logs.String(); !strings.Contains(logs, "errors=0") {
 		t.Errorf("the run has errors:\n%s", logs)
+	}
+}
+
+// policyOfAnotherWriterAfterADelete runs three steps. The service writes the
+// policies of the project grafana. The project is deleted, and the run that
+// deletes its policies ends early for the cluster after a failed mount read.
+// Another writer then writes a policy with a free name of grafana, and the
+// project grafana is created again. It returns the name and the text of that
+// policy.
+func policyOfAnotherWriterAfterADelete(t *testing.T, earlyEnd bool) (*openbaoSetup, string, string) {
+	t.Helper()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", nil)
+	fake.addProject("grafana", trusted(oneStatement))
+	setup := newTrustSetup(t, fake)
+	ctx := context.Background()
+	setup.syncer.reconcile(ctx)
+	name := policyNameOf("grafana", "project-member")
+	if got, _ := setup.bao.policy(name); got != wantPolicyText("grafana", "project-member") {
+		t.Fatalf("policy after the first run = %q, want the policy of the service", got)
+	}
+
+	fake.removeProject("grafana")
+	if earlyEnd {
+		setup.bao.fail("sys/mounts/kubernetes/c-1", http.StatusInternalServerError)
+	}
+	setup.clock.advance(time.Minute)
+	setup.syncer.reconcile(ctx)
+	if _, ok := setup.bao.policy(name); ok {
+		t.Fatal("the policy of the deleted project stays")
+	}
+	setup.bao.fail("sys/mounts/kubernetes/c-1", 0)
+
+	foreign := "path \"secret/grafana/*\" {\n  capabilities = [\"read\"]\n}\n"
+	setup.bao.setPolicy(name, foreign)
+	fake.addProject("grafana", trusted(oneStatement))
+	return setup, name, foreign
+}
+
+func TestReconcileWritesNoLoginRoleForAPolicyOfAnotherWriterAfterAnEarlyEnd(t *testing.T) {
+	t.Parallel()
+	setup, name, foreign := policyOfAnotherWriterAfterADelete(t, true)
+	setup.clock.advance(time.Minute)
+	setup.syncer.reconcile(context.Background())
+
+	if got, _ := setup.bao.policy(name); got != foreign {
+		t.Errorf("policy = %q, want the text of the other writer", got)
+	}
+	if login, ok := setup.bao.login(githubMount, "c-1_grafana_deploy"); ok {
+		t.Errorf("the service wrote the login role with token_policies %v, and that policy has the text of another writer", login["token_policies"])
+	}
+}
+
+func TestReconcileKeepsAPolicyOfAnotherWriterAfterAnEarlyEnd(t *testing.T) {
+	t.Parallel()
+	setup, name, foreign := policyOfAnotherWriterAfterADelete(t, true)
+	setup.clock.advance(11 * time.Minute)
+	setup.syncer.reconcile(context.Background())
+
+	if got, _ := setup.bao.policy(name); got != foreign {
+		t.Errorf("policy = %q, want the text of the other writer", got)
+	}
+}
+
+func TestReconcileKeepsAPolicyOfAnotherWriterWithTheNameOfADeletedProject(t *testing.T) {
+	t.Parallel()
+	setup, name, foreign := policyOfAnotherWriterAfterADelete(t, false)
+	setup.clock.advance(time.Minute)
+	setup.syncer.reconcile(context.Background())
+
+	if got, _ := setup.bao.policy(name); got != foreign {
+		t.Errorf("policy = %q, want the text of the other writer", got)
+	}
+	if _, ok := setup.bao.login(githubMount, "c-1_grafana_deploy"); ok {
+		t.Error("the service wrote the login role for the policy of another writer")
+	}
+}
+
+// TestDeletePolicyForgetsThePolicy checks a policy that the service deletes
+// in a run that does not keep the OpenBao objects of its cluster. Another
+// writer can take the name next.
+func TestDeletePolicyForgetsThePolicy(t *testing.T) {
+	t.Parallel()
+	fake := newAccountsFake(t)
+	fake.addProject("p-alpha", nil)
+	setup := newOpenBaoSetup(t, fake)
+	setup.syncer.reconcile(context.Background())
+	name := policyNameOf("p-alpha", "read-only")
+	w := setup.syncer.openbao
+	if err := w.credentialsOf(acctCluster, name); err != nil || !w.claim(acctCluster, policyKey(name), false) {
+		t.Fatalf("the run left no entry of %s: %v", name, err)
+	}
+
+	if !setup.syncer.deletePolicy(context.Background(), acctCluster, name) {
+		t.Fatalf("the delete of %s failed", name)
+	}
+
+	if w.claim(acctCluster, policyKey(name), false) {
+		t.Error("the service still owns the name of the deleted policy")
+	}
+	if err := w.credentialsOf(acctCluster, name); !errors.Is(err, errNotChecked) {
+		t.Errorf("credentials of the deleted policy = %v, want %v", err, errNotChecked)
 	}
 }
 
