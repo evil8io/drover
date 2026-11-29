@@ -117,7 +117,7 @@ func filterWatchUpgrade(ctx context.Context, resp *http.Response, allow func(nam
 
 	reader, writer := io.Pipe()
 	relay := &watchRelay{writer: writer, upgraded: newUpstreamHolder(upstream)}
-	registry.add(writer, true, slot, &relay.mu)
+	registry.add(writer, true, slot, &relay.mu, relay.upgraded.finish)
 	metrics.watchOpened(ctx)
 	resp.Body = &upgradedWatch{PipeReader: reader, upstream: relay.upgraded}
 

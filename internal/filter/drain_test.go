@@ -86,18 +86,19 @@ func TestDrainEndsWatchWithEOF(t *testing.T) {
 		t.Errorf("read error = %v, want io.EOF", err)
 	}
 
-	// Unblock the goroutine's read of upstream, so it can remove itself.
+	// The drain closes the upstream. The fake upstream reads from a pipe,
+	// so the test closes that pipe too, and the goroutine removes itself.
 	_ = upstreamWriter.Close()
 	select {
 	case <-goroutineEnded:
 	case <-time.After(5 * time.Second):
-		t.Fatal("the goroutine did not end after the drain")
+		t.Fatal("the drain did not close the upstream")
 	}
 
-	if got := registry.len(); got != 0 {
-		t.Errorf("registry length after the goroutine ends = %d, want 0", got)
+	if !waitFor(func() bool { return registry.len() == 0 }) {
+		t.Errorf("registry length after the goroutine ends = %d, want 0", registry.len())
 	}
-	if got := registry.reservedCount(); got != 0 {
-		t.Errorf("reserved slots after the goroutine ends = %d, want 0", got)
+	if !waitFor(func() bool { return registry.reservedCount() == 0 }) {
+		t.Errorf("reserved slots after the goroutine ends = %d, want 0", registry.reservedCount())
 	}
 }

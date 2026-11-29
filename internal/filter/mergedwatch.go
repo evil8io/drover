@@ -230,7 +230,7 @@ func (s *Service) mergedWatch(req *http.Request, target collectionTarget, set al
 		go merge.endAfter(ctx, watchTimeout(req.URL.Query()))
 	}
 	go merge.finishOnEnd(ctx)
-	go s.trackAllowedSet(ctx, req.Clone(ctx), target, names, streams, merge)
+	go s.trackAllowedSet(merge.ctx, req.Clone(ctx), target, names, streams, merge)
 
 	result.outcome, result.status = outcomeFannedOut, resp.StatusCode
 	if len(streams) == 0 {
@@ -374,7 +374,7 @@ func (s *Service) newMerge(req *http.Request, target collectionTarget, slot *wat
 
 	key := req.Header.Get("Sec-Websocket-Key")
 	if !isWebsocketUpgrade(req.Header) || key == "" {
-		s.watches.add(writer, false, slot, nil)
+		s.watches.add(writer, false, slot, nil, merge.cancel)
 		s.metrics.watchOpened(ctx)
 		return merge, &http.Response{
 			Status:        "200 OK",
@@ -400,7 +400,7 @@ func (s *Service) newMerge(req *http.Request, target collectionTarget, slot *wat
 		header.Set("Sec-Websocket-Protocol", subprotocol)
 	}
 
-	s.watches.add(writer, true, slot, &merge.mu)
+	s.watches.add(writer, true, slot, &merge.mu, merge.cancel)
 	s.metrics.watchOpened(ctx)
 	s.logger.DebugContext(ctx, "opened an upgraded merged watch",
 		"cluster", target.cluster, "resource", target.resource, "subprotocol", subprotocol)
@@ -848,13 +848,15 @@ func (m *watchMerge) endWith(event json.RawMessage, message string, attrs ...any
 	})
 }
 
-// finishOnEnd releases the merge once the stream ends, or once the client
-// leaves. It takes the merge out of the registry, lowers the open-watch count,
-// and closes every upstream watch, which ends the goroutine of each.
+// finishOnEnd releases the merge once the stream ends, once the client
+// leaves, or once a drain ends the stream through the registry. It takes the
+// merge out of the registry, lowers the open-watch count, and closes every
+// upstream watch, which ends the goroutine of each.
 func (m *watchMerge) finishOnEnd(ctx context.Context) {
 	select {
 	case <-ctx.Done():
 	case <-m.stop:
+	case <-m.ctx.Done():
 	}
 
 	m.svc.watches.remove(m.writer)

@@ -699,15 +699,16 @@ func TestDrainEndsUpgradedWatch(t *testing.T) {
 	}
 	h.wantEnd(t)
 
-	// Unblock the read of the goroutine, so it can remove itself.
+	// The drain closes the upstream. The fake upstream reads from a pipe,
+	// so the test closes that pipe too, and the goroutine removes itself.
 	_ = sourceWriter.Close()
 	select {
 	case <-h.upstream.done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("the goroutine did not end after the drain")
+		t.Fatal("the drain did not close the upstream")
 	}
-	if got := h.registry.len(); got != 0 {
-		t.Errorf("registry length after the goroutine ends = %d, want 0", got)
+	if !waitFor(func() bool { return h.registry.len() == 0 }) {
+		t.Errorf("registry length after the goroutine ends = %d, want 0", h.registry.len())
 	}
 }
 
@@ -779,7 +780,7 @@ func TestWatchRegistryEndIsIdempotentForAnUpgradedStream(t *testing.T) {
 	t.Parallel()
 	reader, writer := io.Pipe()
 	registry, slot := newTestRegistry(t)
-	registry.add(writer, true, slot, nil)
+	registry.add(writer, true, slot, nil, nil)
 
 	var frames []wsTestFrame
 	done := make(chan struct{})

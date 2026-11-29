@@ -347,7 +347,7 @@ func TestWatchRegistryEndHoldsTheLockOfTheStream(t *testing.T) {
 	reader, writer := io.Pipe()
 	registry, slot := newTestRegistry(t)
 	var lock sync.Mutex
-	registry.add(writer, true, slot, &lock)
+	registry.add(writer, true, slot, &lock, nil)
 
 	lock.Lock()
 	ended := make(chan struct{})
