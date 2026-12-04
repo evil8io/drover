@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.32.1](https://github.com/evil8io/drover/compare/v0.32.0...v0.32.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **deps:** update opentelemetry-go monorepo to v1.48.0 ([#193](https://github.com/evil8io/drover/issues/193)) ([ede9e31](https://github.com/evil8io/drover/commit/ede9e311051ce7bb9c9063e38f2dd54df9c213a0))
+
+
+### Miscellaneous Chores
+
+* **deps:** update golang:1.27 docker digest to 6c84d96 ([#191](https://github.com/evil8io/drover/issues/191)) ([5c5f950](https://github.com/evil8io/drover/commit/5c5f9500532bb5c21855f9c055d27d16bd784ed7))
+
 ## [0.32.0](https://github.com/evil8io/drover/compare/v0.31.1...v0.32.0) (2026-11-29)
 
 
