@@ -493,7 +493,11 @@ The service writes JSON logs to stderr. When the file `/sys/fs/cgroup/memory.max
 
 When `--otlp-endpoint` is set, the service produces a span named `reconcile` for each reconcile run. It produces a span named `patch_namespace` for each patch request of a namespace. That span has the attributes `drover.cluster`, `drover.origin`, and `k8s.namespace.name`. The `drover.origin` value is `reconcile`, `watch`, or `project`.
 
-With `--openbao-address`, the service also produces a span named `openbao_login` for the OpenBao login. It produces a span named `openbao_config` for the config write of one cluster, with the attribute `drover.cluster`. The service exports these metrics:
+With `--openbao-address`, the service also produces a span named `openbao_login` for the OpenBao login. It produces a span named `openbao_config` for the config write of one cluster, with the attribute `drover.cluster`.
+
+Each request to OpenBao has a client span. The otelhttp wrapper of the client sets the status Error on the span of each answer with a status of 400 or higher. OpenBao answers 404 without a message to a LIST without keys. The service expects that answer, so it sets the status Ok on its span. The span of a 404 with a message has the status Error, for example for a path under a missing mount. The span of a 404 for a read also has the status Error.
+
+The service exports these metrics:
 
 | Metric | Kind | Unit | Attributes |
 | --- | --- | --- | --- |

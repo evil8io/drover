@@ -260,7 +260,7 @@ func (w *openbaoWriter) list(ctx context.Context, path string) ([]string, error)
 	}
 	err := w.call(ctx, http.MethodGet, path, url.Values{"list": []string{"true"}}, nil, &answer)
 	var failure openbaoError
-	if errors.As(err, &failure) && failure.status == http.StatusNotFound && len(failure.messages) == 0 {
+	if errors.As(err, &failure) && failure.emptyList() {
 		return nil, nil
 	}
 	return answer.Data.Keys, err
