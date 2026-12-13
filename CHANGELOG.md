@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.32.1](https://github.com/evil8io/drover/compare/v0.32.0...v0.32.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **deps:** update module google.golang.org/grpc to v1.86.0 ([#197](https://github.com/evil8io/drover/issues/197)) ([e4b040b](https://github.com/evil8io/drover/commit/e4b040bec31a014de63c0519faa6230131482a6e))
+* **deps:** update opentelemetry-go monorepo to v1.48.0 ([#193](https://github.com/evil8io/drover/issues/193)) ([ede9e31](https://github.com/evil8io/drover/commit/ede9e311051ce7bb9c9063e38f2dd54df9c213a0))
+* **deps:** update opentelemetry-go-contrib monorepo to v0.73.0 ([#194](https://github.com/evil8io/drover/issues/194)) ([555af3e](https://github.com/evil8io/drover/commit/555af3e8b4919c78397384b23e6084fea4b5bbae))
+* **project-sync:** set the span status Ok when OpenBao answers 404 to a LIST without keys ([#199](https://github.com/evil8io/drover/issues/199)) ([d418cdd](https://github.com/evil8io/drover/commit/d418cdda1b2bb7ce95ae57a0b915514cf3457425))
+
+
+### Miscellaneous Chores
+
+* **deps:** update dependency golangci/golangci-lint to v2.16.0 ([#198](https://github.com/evil8io/drover/issues/198)) ([861b80e](https://github.com/evil8io/drover/commit/861b80ebe9fa5a2712f0a4c6714939fab886f16b))
+* **deps:** update golang:1.27 docker digest to 69a6673 ([#195](https://github.com/evil8io/drover/issues/195)) ([55aecdb](https://github.com/evil8io/drover/commit/55aecdb411b56fd2fd44fcdd4150b38d99b9e02e))
+* **deps:** update golang:1.27 docker digest to 6c84d96 ([#191](https://github.com/evil8io/drover/issues/191)) ([5c5f950](https://github.com/evil8io/drover/commit/5c5f9500532bb5c21855f9c055d27d16bd784ed7))
+* **deps:** update googleapis/release-please-action digest to 668c1de ([#196](https://github.com/evil8io/drover/issues/196)) ([8f339a2](https://github.com/evil8io/drover/commit/8f339a22ba48f7d2878a2598fcb90ca0d2f33d99))
+
 ## [0.32.0](https://github.com/evil8io/drover/compare/v0.31.1...v0.32.0) (2026-11-29)
 
 
