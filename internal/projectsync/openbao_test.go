@@ -12,8 +12,12 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // accountNamespaceIn returns a namespace of the account project p-acct with
@@ -1456,6 +1460,58 @@ func TestOpenBaoLogsInAgainOnceAfterA403(t *testing.T) {
 	}
 	if !strings.Contains(setup.logs.String(), `level=ERROR msg="the OpenBao policy list request failed"`) {
 		t.Errorf("no error line for the denied policy list:\n%s", setup.logs.String())
+	}
+}
+
+// TestOpenBaoSetsTheStatusOkOnlyOnTheSpanOfAListWithoutKeys checks the
+// status of the client span of three answers with 404. The span of a LIST
+// without keys has the status Ok. The span of a LIST under a missing mount
+// and the span of a read of a missing policy have the status Error.
+func TestOpenBaoSetsTheStatusOkOnlyOnTheSpanOfAListWithoutKeys(t *testing.T) {
+	t.Parallel()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	setup := newOpenBaoSetup(t, newAccountsFake(t), func(cfg *Config) {
+		cfg.TracerProvider = provider
+	})
+	setup.bao.addAuthMount(jwtAuthPrefix + "github")
+	w := setup.syncer.openbao
+	ctx, parent := provider.Tracer("test").Start(context.Background(), "test")
+
+	if keys, err := w.list(ctx, jwtAuthPrefix+"github/role"); err != nil || len(keys) != 0 {
+		t.Fatalf("list without keys = %v, %v, want no keys and no error", keys, err)
+	}
+	if _, err := w.list(ctx, jwtAuthPrefix+"gitlab/role"); !missingMount(err) {
+		t.Fatalf("list under a missing mount = %v, want the error of a missing mount", err)
+	}
+	if _, err := w.readPolicy(ctx, "missing"); !hasOpenBaoStatus(err, http.StatusNotFound) {
+		t.Fatalf("read of a missing policy = %v, want status 404", err)
+	}
+	parent.End()
+
+	got := make(map[string]codes.Code)
+	for _, span := range recorder.Ended() {
+		if span.SpanKind() != trace.SpanKindClient {
+			continue
+		}
+		for _, kv := range span.Attributes() {
+			if kv.Key != "url.full" {
+				continue
+			}
+			if u, err := url.Parse(kv.Value.AsString()); err == nil {
+				got[u.Path] = span.Status().Code
+			}
+		}
+	}
+	want := map[string]codes.Code{
+		"/v1/" + jwtAuthPrefix + "github/role": codes.Ok,
+		"/v1/" + jwtAuthPrefix + "gitlab/role": codes.Error,
+		"/v1/sys/policies/acl/missing":         codes.Error,
+	}
+	for path, code := range want {
+		if got[path] != code {
+			t.Errorf("status of the span of %s = %v, want %v", path, got[path], code)
+		}
 	}
 }
 

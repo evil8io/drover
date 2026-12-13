@@ -183,7 +183,7 @@ func newOpenBaoWriter(cfg OpenBaoConfig, timeout time.Duration, userAgent string
 		credentialMaxTTL: cfg.CredentialMaxTTL,
 		timeout:          timeout,
 		userAgent:        userAgent,
-		client:           &http.Client{Transport: rancherclient.WrapTransport(transport, meterProvider)},
+		client:           &http.Client{Transport: rancherclient.WrapTransport(emptyListTransport{base: transport}, meterProvider)},
 		tracer:           tracer,
 		now:              time.Now,
 		written:          make(map[string]openbaoEntry),
@@ -797,6 +797,12 @@ func (e openbaoError) Error() string {
 	return fmt.Sprintf("%s %s returned status %d: %s", e.method, e.path, e.status, strings.Join(e.messages, "; "))
 }
 
+// emptyList reports whether e is the answer of OpenBao to a LIST without
+// keys: 404 without a message.
+func (e openbaoError) emptyList() bool {
+	return e.status == http.StatusNotFound && len(e.messages) == 0
+}
+
 // hasOpenBaoStatus reports whether err is an openbaoError with status.
 func hasOpenBaoStatus(err error, status int) bool {
 	var answer openbaoError
@@ -820,4 +826,37 @@ func missingMount(err error) bool {
 		})
 	}
 	return false
+}
+
+// emptyListTransport sets the status Ok on the client span of a LIST without
+// keys. OpenBao answers such a LIST with 404 without a message, and list
+// returns no keys for that answer. otelhttp sets the status Error on the span
+// of each 4xx answer after emptyListTransport returns. A status Ok is final,
+// so the status Error does not replace it. emptyListTransport must be the base
+// transport of otelhttp, because it sets the status on the span in the
+// context of the request. Above otelhttp, that span is the parent span.
+type emptyListTransport struct {
+	base http.RoundTripper
+}
+
+func (t emptyListTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	list := req.Method == "LIST" || (req.Method == http.MethodGet && req.URL.Query().Get("list") == "true")
+	if err != nil || !list || resp.StatusCode != http.StatusNotFound {
+		return resp, err
+	}
+	// A LIST without keys and a LIST under a missing mount differ only in
+	// the body. otelhttp ends the span when the caller reads the body to its
+	// end or closes it, so the transport reads the body before it sets the
+	// status.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOpenBaoBody))
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	if newOpenBaoError(req.Method, req.URL.Path, resp.StatusCode, body).emptyList() {
+		trace.SpanFromContext(req.Context()).SetStatus(codes.Ok, "")
+	}
+	return resp, nil
 }
