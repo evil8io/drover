@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.2](https://github.com/evil8io/drover/compare/v0.32.1...v0.32.2) (2026-12-16)
+
+
+### Miscellaneous Chores
+
+* **deps:** update googleapis/release-please-action digest to 551209b ([#200](https://github.com/evil8io/drover/issues/200)) ([6ef2b1e](https://github.com/evil8io/drover/commit/6ef2b1ec8077b6ae422a6d9224da99998265648d))
+
 ## [0.32.1](https://github.com/evil8io/drover/compare/v0.32.0...v0.32.1) (2026-12-13)
 
 
